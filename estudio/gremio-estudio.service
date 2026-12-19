@@ -1,0 +1,15 @@
+[Unit]
+Description=Estudio del gremio (guild model pool)
+After=network-online.target
+
+[Service]
+User=agente
+WorkingDirectory=/home/agente/gremio/gremio-estudio
+ExecStart=/usr/bin/node estudio/server.js
+Environment=PORT=8095
+Environment=GREMIO_DIR=/home/agente/gremio/guild-model-pool
+EnvironmentFile=-/home/agente/gremio/estudio.env
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,32 @@
+[
+  {
+    "id": "giga-3060",
+    "url": "http://192.168.50.158:8080/v1",
+    "modelo": "qwen3.6-35b-a3b",
+    "ctx": 65536,
+    "nota": "laptop G5, suele estar apagada",
+    "acciones": [
+      { "nombre": "Pausar lab", "cmd": "ssh server-giga sudo systemctl stop lab-ciclo.timer" },
+      { "nombre": "Reanudar lab", "cmd": "ssh server-giga sudo systemctl start lab-ciclo.timer" }
+    ]
+  },
+  {
+    "id": "server-1050",
+    "url": "http://192.168.50.175:8080/v1",
+    "modelo": "qwen3.5-4b",
+    "ctx": 65536,
+    "nota": "Dell, GTX 1050 4GB",
+    "acciones": [
+      { "nombre": "Pausar lab", "cmd": "ssh server1050ti sudo systemctl stop lab-ciclo.timer" },
+      { "nombre": "Reanudar lab", "cmd": "ssh server1050ti sudo systemctl start lab-ciclo.timer" }
+    ]
+  },
+  {
+    "id": "deepseek",
+    "url": "https://api.deepseek.com/v1",
+    "modelo": "deepseek-chat",
+    "ctx": 64000,
+    "apiKeyEnv": "DEEPSEEK_API_KEY",
+    "nota": "de paga, solo si se escala"
+  }
+]

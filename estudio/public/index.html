@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gremio — estudio</title>
+<style>
+  :root { --bg:#14161a; --panel:#1c1f25; --borde:#2b3038; --texto:#e4e6ea; --tenue:#8b93a1; --ok:#4cc38a; --mal:#e5534b; --aviso:#d9a53f; --acento:#7aa2f7; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--texto); font:14px/1.45 system-ui, sans-serif; }
+  header { padding:14px 18px; border-bottom:1px solid var(--borde); display:flex; align-items:baseline; gap:12px; }
+  header h1 { margin:0; font-size:18px; } header span { color:var(--tenue); font-size:12px; }
+  main { display:grid; grid-template-columns: 320px 1fr 1fr; gap:14px; padding:14px; }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+  section { background:var(--panel); border:1px solid var(--borde); border-radius:8px; padding:12px; min-width:0; }
+  h2 { margin:0 0 10px; font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--tenue); }
+  .taller, .encargo { border:1px solid var(--borde); border-radius:6px; padding:9px; margin-bottom:8px; }
+  .fila { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .punto { width:9px; height:9px; border-radius:50%; background:var(--mal); flex:none; }
+  .punto.si { background:var(--ok); }
+  .tenue { color:var(--tenue); font-size:12px; }
+  .chip { font-size:11px; padding:1px 7px; border-radius:10px; border:1px solid var(--borde); color:var(--tenue); }
+  .e-pendiente{color:var(--tenue)} .e-aprobado{color:var(--acento);border-color:var(--acento)} .e-en_curso{color:var(--aviso);border-color:var(--aviso)}
+  .e-revision{color:#c39af7;border-color:#c39af7} .e-listo{color:var(--ok);border-color:var(--ok)} .e-fallido{color:var(--mal);border-color:var(--mal)}
+  button, select, input, textarea { background:#252a32; color:var(--texto); border:1px solid var(--borde); border-radius:5px; padding:6px 9px; font:inherit; }
+  button { cursor:pointer; } button:hover { border-color:var(--acento); } button.primario { background:#2d4a7a; border-color:#3d63a3; }
+  button:disabled { opacity:.45; cursor:default; }
+  textarea { width:100%; min-height:90px; resize:vertical; } input[type=text] { width:100%; }
+  form label { display:block; margin:6px 0 3px; color:var(--tenue); font-size:12px; }
+  .titulo { font-weight:600; } .detalle { color:var(--tenue); font-size:12px; white-space:pre-wrap; margin:4px 0 6px; max-height:60px; overflow:hidden; }
+  .encargo.sel { border-color:var(--acento); }
+  #log { font:12px/1.5 ui-monospace, monospace; height:calc(100vh - 210px); min-height:300px; overflow:auto; background:#111317; border-radius:6px; padding:8px; }
+  #log div { padding:2px 0; border-bottom:1px solid #1b1e24; white-space:pre-wrap; word-break:break-word; }
+  .l-error{color:var(--mal)} .l-fin,.l-commit{color:var(--ok)} .l-modelo{color:#c9d1d9} .l-herramienta{color:var(--acento)} .l-paso,.l-contexto{color:var(--tenue)} .l-accion{color:var(--aviso)}
+  .barra { height:6px; background:#252a32; border-radius:3px; overflow:hidden; margin:6px 0; } .barra i { display:block; height:100%; background:var(--ok); width:0; }
+  .barra.alta i { background:var(--aviso); } .barra.roja i { background:var(--mal); }
+</style>
+</head>
+<body>
+<header><h1>Gremio — estudio</h1><span>guild model pool · tú y yo orquestamos, ellos hacen las partes</span></header>
+<main>
+  <div>
+    <section>
+      <h2>Talleres</h2>
+      <div id="talleres" class="tenue">cargando…</div>
+    </section>
+    <section style="margin-top:14px">
+      <h2>Nuevo encargo</h2>
+      <form id="nuevo">
+        <label>Proyecto</label><select name="proyecto" id="selProyecto"></select>
+        <label>Oficio</label>
+        <select name="oficio">
+          <option>programador</option><option>modelador</option><option>guionista</option>
+          <option>ilustrador</option><option>sonidista</option><option>qa</option><option>productor</option>
+        </select>
+        <label>Título</label><input type="text" name="titulo" required>
+        <label>Detalle (qué debe hacer y qué NO)</label><textarea name="detalle" required></textarea>
+        <div style="margin-top:8px"><button class="primario">Crear encargo</button></div>
+      </form>
+    </section>
+  </div>
+
+  <section>
+    <h2>Encargos</h2>
+    <div id="encargos" class="tenue">cargando…</div>
+  </section>
+
+  <section>
+    <h2>Bitácora <span id="logDe" class="tenue"></span></h2>
+    <div class="tenue" id="ctxTexto"></div>
+    <div class="barra" id="ctxBarra"><i></i></div>
+    <div id="log"></div>
+  </section>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]));
+let datos = { talleres: [], proyectos: [], encargos: [] };
+let seleccionado = null;
+
+async function api(ruta, opts = {}) {
+  const r = await fetch(ruta, { headers: { 'Content-Type': 'application/json' }, ...opts });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+async function refrescar() {
+  datos = await api('/api/estado');
+  pintarTalleres();
+  // no repintar encargos mientras eliges taller o pasos, para no perder la seleccion
+  if (!$('#encargos').contains(document.activeElement) || document.activeElement.tagName === 'BUTTON') pintarEncargos();
+  const sel = $('#selProyecto');
+  if (!sel.options.length) sel.innerHTML = datos.proyectos.map((p) => `<option>${esc(p)}</option>`).join('');
+}
+
+function pintarTalleres() {
+  $('#talleres').innerHTML = datos.talleres.map((t) => `
+    <div class="taller">
+      <div class="fila"><span class="punto ${t.enLinea ? 'si' : ''}"></span><b>${esc(t.id)}</b>
+        <span class="chip">${t.ocupadoCon ? 'ocupado: ' + esc(t.ocupadoCon) : (t.enLinea ? 'libre' : 'apagado')}</span></div>
+      <div class="tenue">${esc(t.modelo)} · ctx ${t.ctx || '?'}${t.nota ? ' · ' + esc(t.nota) : ''}</div>
+      ${t.acciones.length ? `<div class="fila" style="margin-top:6px">${t.acciones.map((a) =>
+        `<button data-accion="${esc(a)}" data-taller="${esc(t.id)}">${esc(a)}</button>`).join('')}</div>` : ''}
+    </div>`).join('') || '<div class="tenue">Sin talleres en config/talleres.json</div>';
+}
+
+function opcionesTalleres() {
+  return datos.talleres.map((t) => `<option value="${esc(t.id)}" ${!t.enLinea || t.ocupadoCon ? 'disabled' : ''}>${esc(t.id)} — ${esc(t.modelo)}${!t.enLinea ? ' (apagado)' : t.ocupadoCon ? ' (ocupado)' : ''}</option>`).join('');
+}
+
+function pintarEncargos() {
+  const lista = [...datos.encargos].reverse();
+  $('#encargos').innerHTML = lista.map((e) => {
+    const corriendo = e.estado === 'en_curso';
+    return `
+    <div class="encargo ${seleccionado === e.id ? 'sel' : ''}" data-id="${esc(e.id)}">
+      <div class="fila"><b>${esc(e.id)}</b><span class="chip e-${esc(e.estado)}">${esc(e.estado)}</span>
+        <span class="chip">${esc(e.oficio)}</span>${e.asignado ? `<span class="tenue">· ${esc(e.asignado)} · intento ${e.intentos}</span>` : ''}</div>
+      <div class="titulo">${esc(e.titulo)}</div>
+      <div class="detalle">${esc(e.detalle)}</div>
+      <div class="fila">
+        ${corriendo ? `<button data-cancelar="${esc(e.id)}">Cancelar</button>` : `
+          <select data-taller-de="${esc(e.id)}">${opcionesTalleres()}</select>
+          <input type="number" min="5" max="200" value="40" title="máx. pasos" style="width:70px" data-pasos-de="${esc(e.id)}">
+          <button class="primario" data-correr="${esc(e.id)}">Asignar y correr</button>`}
+        <button data-log="${esc(e.id)}">Bitácora</button>
+        ${e.estado === 'revision' ? `<button data-estado="listo" data-id2="${esc(e.id)}">Aprobar</button><button data-estado="pendiente" data-id2="${esc(e.id)}">Rehacer</button>` : ''}
+      </div>
+    </div>`;
+  }).join('') || '<div class="tenue">Sin encargos todavía</div>';
+}
+
+function lineaLog(ev) {
+  let txt = '';
+  const h = ev.t ? ev.t.slice(11, 19) + '  ' : '';
+  switch (ev.tipo) {
+    case 'paso': txt = `— paso ${ev.paso}/${ev.maxPasos}`; break;
+    case 'contexto': pintarContexto(ev); return null;
+    case 'herramienta': txt = `▸ ${ev.nombre} ${ev.resumen || ''}${ev.salida ? '\n   ' + ev.salida.split('\n').slice(0, 6).join('\n   ') : ''}`; break;
+    case 'modelo': txt = `💬 ${ev.texto}`; break;
+    case 'terminado': txt = ev.ok ? `✔ ${ev.texto}` : `✖ ${ev.texto}`; break;
+    default: txt = ev.texto || JSON.stringify(ev);
+  }
+  const d = document.createElement('div');
+  d.className = 'l-' + (ev.tipo === 'terminado' ? (ev.ok ? 'fin' : 'error') : ev.tipo);
+  d.textContent = h + txt;
+  return d;
+}
+
+function pintarContexto(ev) {
+  const pct = ev.ctx ? Math.min(100, Math.round(ev.tokens / ev.ctx * 100)) : 0;
+  $('#ctxTexto').textContent = `contexto: ${ev.tokens} / ${ev.ctx} tokens (${pct}%) · corte en ${ev.presupuesto}`;
+  const b = $('#ctxBarra'); b.querySelector('i').style.width = pct + '%';
+  b.className = 'barra' + (pct > 75 ? ' roja' : pct > 50 ? ' alta' : '');
+}
+
+async function verLog(id) {
+  seleccionado = id; pintarEncargos();
+  $('#logDe').textContent = '· ' + id;
+  $('#log').innerHTML = ''; $('#ctxTexto').textContent = ''; $('#ctxBarra i').style.width = 0;
+  for (const ev of await api(`/api/encargos/${id}/log`)) { const d = lineaLog(ev); if (d) $('#log').append(d); }
+  $('#log').scrollTop = 1e9;
+}
+
+document.addEventListener('click', async (ev) => {
+  const b = ev.target.closest('button'); if (!b) return;
+  try {
+    if (b.dataset.correr) {
+      const id = b.dataset.correr;
+      const taller = document.querySelector(`[data-taller-de="${id}"]`).value;
+      const maxPasos = document.querySelector(`[data-pasos-de="${id}"]`).value;
+      if (!taller) return alert('No hay taller libre y en línea');
+      await api(`/api/encargos/${id}/correr`, { method: 'POST', body: JSON.stringify({ taller, maxPasos }) });
+      await verLog(id); await refrescar();
+    } else if (b.dataset.cancelar) {
+      await api(`/api/encargos/${b.dataset.cancelar}/cancelar`, { method: 'POST' });
+    } else if (b.dataset.log) {
+      await verLog(b.dataset.log);
+    } else if (b.dataset.estado) {
+      await api(`/api/encargos/${b.dataset.id2}/estado`, { method: 'POST', body: JSON.stringify({ estado: b.dataset.estado }) });
+    } else if (b.dataset.accion) {
+      b.disabled = true;
+      const r = await api(`/api/talleres/${b.dataset.taller}/accion`, { method: 'POST', body: JSON.stringify({ nombre: b.dataset.accion }) });
+      b.disabled = false;
+      if (!r.ok) alert('Falló: ' + r.salida);
+      await refrescar();
+    }
+  } catch (e) { alert(e.message); b.disabled = false; }
+});
+
+$('#nuevo').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const f = Object.fromEntries(new FormData(ev.target));
+  try { const e = await api('/api/encargos', { method: 'POST', body: JSON.stringify(f) }); ev.target.reset(); seleccionado = e.id; await refrescar(); }
+  catch (e) { alert(e.message); }
+});
+
+const fuente = new EventSource('/api/eventos');
+fuente.onmessage = (m) => {
+  const ev = JSON.parse(m.data);
+  if (ev.tipo === 'refrescar') return refrescar();
+  if (ev.tipo === 'accion' || ev.encargo === seleccionado) {
+    const d = lineaLog(ev); if (d) { $('#log').append(d); $('#log').scrollTop = 1e9; }
+  }
+};
+
+refrescar();
+setInterval(refrescar, 15000);
+</script>
+</body>
+</html>
