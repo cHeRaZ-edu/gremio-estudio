@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# gremio-llm: el estudio del gremio usa el llama-server de ESTA maquina sin chocar con lab-modelos.
+# Reusa la configuracion del lab (equipo.py / equipo.conf) y su candado (~/lab/.lock).
+#
+#   gremio-llm estado            -> JSON: si el lab esta corriendo, si el gremio tiene la maquina y que modelo
+#   gremio-llm usar RUTA_REL     -> toma la maquina (para el servicio normal) y levanta ese .gguf en el puerto
+#                                   del servicio. RUTA_REL es relativa a MODELS (como la muestra el panel del lab)
+#   gremio-llm soltar            -> apaga el llama-server del gremio, suelta el candado y regresa el servicio
+#
+# Se instala en ~/lab (junto a lab.sh). Salida 3 = el lab esta ocupado.
+set -u
+LAB="${LAB:-$HOME/lab}"
+eval "$(python3 "$LAB/equipo.py" --env)" || { echo "no pude leer equipo.py --env" >&2; exit 1; }
+PUERTO="${GREMIO_PUERTO:-8080}"
+CTXG="${GREMIO_CTX:-32768}"
+EST="$LAB/.gremio"
+mkdir -p "$EST" "$LAB/logs"
+
+vivo() { [ -s "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
+sano() { curl -sf "localhost:$PUERTO/health" >/dev/null; }
+
+tomar_candado() {
+  vivo "$EST/candado.pid" && return 0
+  # el candado lo sostiene este proceso de flock; -o: el sleep no hereda el descriptor
+  setsid flock -n -o "$LAB/.lock" sleep infinity >/dev/null 2>&1 &
+  echo $! > "$EST/candado.pid"
+  sleep 0.7
+  if ! vivo "$EST/candado.pid"; then rm -f "$EST/candado.pid"; return 3; fi
+  if "$LAB/servicio.sh" activo; then echo 1 > "$EST/servicio_estaba"; "$LAB/servicio.sh" parar; sleep 3; else echo 0 > "$EST/servicio_estaba"; fi
+}
+
+parar_srv() {
+  if vivo "$EST/srv.pid"; then kill "$(cat "$EST/srv.pid")" 2>/dev/null; sleep 2; kill -9 "$(cat "$EST/srv.pid")" 2>/dev/null; fi
+  rm -f "$EST/srv.pid" "$EST/modelo"
+}
+
+case "${1:-}" in
+  estado)
+    lab=false; flock -n "$LAB/.lock" true 2>/dev/null || lab=true
+    gremio=false; vivo "$EST/candado.pid" && { gremio=true; lab=false; }
+    modelo=""; vivo "$EST/srv.pid" && modelo="$(cat "$EST/modelo" 2>/dev/null)"
+    printf '{"lab_ocupado":%s,"gremio":%s,"modelo":"%s","sano":%s}\n' "$lab" "$gremio" "$(basename "$modelo")" "$(sano && echo true || echo false)"
+    ;;
+  usar)
+    rel="${2:?falta la ruta del modelo}"
+    case "$rel" in /*|*..*) echo "ruta invalida" >&2; exit 2 ;; esac
+    archivo="$MODELS/$rel"
+    [ -f "$archivo" ] || { echo "no existe $archivo" >&2; exit 2; }
+    if vivo "$EST/srv.pid" && [ "$(cat "$EST/modelo" 2>/dev/null)" = "$archivo" ] && sano; then echo "ya cargado"; exit 0; fi
+    tomar_candado || { echo "el lab esta ocupado" >&2; exit 3; }
+    parar_srv
+    tam_gb=$(awk "BEGIN{printf \"%.2f\", $(stat -c %s "$archivo")/1073741824}")
+    if awk "BEGIN{exit !($GPU_MAX_GB <= 0)}"; then capas="-ngl 0"
+    elif awk "BEGIN{exit !($tam_gb <= $GPU_MAX_GB)}"; then capas="-ngl 99"
+    else capas=""; fi      # mas grande que la VRAM: llama.cpp reparte GPU + RAM
+    # shellcheck disable=SC2086
+    nohup "$BIN/llama-server" -m "$archivo" $capas -fa "$FA" -c "$CTXG" --parallel 1 \
+      --cache-type-k "$KV" --cache-type-v "$KV" --jinja --host 0.0.0.0 --port "$PUERTO" \
+      > "$LAB/logs/gremio_srv.log" 2>&1 &
+    echo $! > "$EST/srv.pid"; echo "$archivo" > "$EST/modelo"
+    for _ in $(seq 1 $(( ${ESPERA_CARGA:-300} / 2 ))); do
+      sano && { echo "cargado $rel"; exit 0; }
+      vivo "$EST/srv.pid" || break
+      sleep 2
+    done
+    echo "no cargo $rel (ver $LAB/logs/gremio_srv.log)" >&2
+    parar_srv; exit 1
+    ;;
+  parar-srv)   # libera la VRAM pero se queda con la maquina (p. ej. antes de generar imagenes)
+    parar_srv; echo ok
+    ;;
+  soltar)
+    parar_srv
+    if vivo "$EST/candado.pid"; then kill -- "-$(cat "$EST/candado.pid")" 2>/dev/null || kill "$(cat "$EST/candado.pid")" 2>/dev/null; fi
+    rm -f "$EST/candado.pid"
+    if [ "$(cat "$EST/servicio_estaba" 2>/dev/null)" = 1 ]; then "$LAB/servicio.sh" iniciar; fi
+    rm -f "$EST/servicio_estaba"
+    echo "soltado"
+    ;;
+  *) echo "uso: $0 estado | usar RUTA_REL | parar-srv | soltar" >&2; exit 2 ;;
+esac

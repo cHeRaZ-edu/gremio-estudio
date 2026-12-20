@@ -77,6 +77,7 @@ const HERRAMIENTAS = [
   { type: 'function', function: { name: 'leer', description: 'Lee un archivo del repo.', parameters: { type: 'object', properties: { ruta: { type: 'string' } }, required: ['ruta'] } } },
   { type: 'function', function: { name: 'escribir', description: 'Crea o reemplaza un archivo completo del repo.', parameters: { type: 'object', properties: { ruta: { type: 'string' }, contenido: { type: 'string' } }, required: ['ruta', 'contenido'] } } },
   { type: 'function', function: { name: 'ejecutar', description: 'Ejecuta UN comando en la raiz del repo (npm, npx, node, ls, cat, mkdir, mv, rm, cp, grep, git status/diff/log/add). Sin ; && | ni redirecciones.', parameters: { type: 'object', properties: { comando: { type: 'string' } }, required: ['comando'] } } },
+  { type: 'function', function: { name: 'traer', description: 'Copia un asset aprobado del espacio de trabajo del proyecto (otras mesas) al repo. origen es relativo al espacio de trabajo (ej. arte/intro/bici-1.png); destino relativo al repo (ej. public/img/bici.png).', parameters: { type: 'object', properties: { origen: { type: 'string' }, destino: { type: 'string' } }, required: ['origen', 'destino'] } } },
   { type: 'function', function: { name: 'terminar', description: 'Marca el encargo como hecho. Llamalo solo cuando todo funcione.', parameters: { type: 'object', properties: { resumen: { type: 'string' } }, required: ['resumen'] } } },
 ];
 
@@ -96,8 +97,17 @@ async function listar(repo, rel) {
   return out.join('\n') || '(vacio)';
 }
 
-async function usarHerramienta(nombre, args, repo) {
+async function usarHerramienta(nombre, args, repo, raiz) {
   switch (nombre) {
+    case 'traer': {
+      if (!raiz) return 'ERROR: este proyecto no tiene espacio de trabajo';
+      const desde = path.resolve(raiz, args.origen || '');
+      if (!desde.startsWith(raiz + path.sep)) return 'ERROR: origen fuera del espacio de trabajo';
+      const hacia = dentroDelRepo(repo, args.destino);
+      await fs.mkdir(path.dirname(hacia), { recursive: true });
+      await fs.copyFile(desde, hacia);
+      return `ok: ${args.origen} -> ${args.destino}`;
+    }
     case 'listar': return await listar(repo, args.ruta);
     case 'leer': return recortar(await fs.readFile(dentroDelRepo(repo, args.ruta), 'utf8'));
     case 'escribir': {
@@ -121,7 +131,7 @@ async function leerSiExiste(p) {
 }
 
 // opciones: { encargo, taller, repo, maxPasos, log(evento), cancelado() }
-export async function correrEncargo({ encargo, taller, repo, maxPasos = 40, log, cancelado }) {
+export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', maxPasos = 40, log, cancelado }) {
   const agents = await leerSiExiste(path.join(repo, 'AGENTS.md'));
   const design = await leerSiExiste(path.join(repo, 'DESIGN.md'));
   const presupuesto = Math.floor((taller.ctx || 32768) * 0.8);
@@ -132,6 +142,7 @@ export async function correrEncargo({ encargo, taller, repo, maxPasos = 40, log,
     'Escribe archivos completos con "escribir". Comprueba tu trabajo con "ejecutar". Cuando todo funcione llama a "terminar".',
     'No hagas commit ni push: el estudio hace el commit al terminar.',
     '', '## AGENTS.md', agents, '', '## DESIGN.md', design,
+    ...(assets ? ['', '## Assets aprobados de otras mesas (usa la herramienta "traer" para copiarlos al repo)', assets] : []),
   ].join('\n');
 
   const mensajes = [
@@ -182,8 +193,8 @@ export async function correrEncargo({ encargo, taller, repo, maxPasos = 40, log,
         return { ok: true, resumen: args.resumen || '', pasos: paso, tokens };
       }
       let resultado;
-      try { resultado = await usarHerramienta(nombre, args, repo); } catch (e) { resultado = `ERROR: ${e.message}`; }
-      const etiqueta = nombre === 'ejecutar' ? args.comando : (args.ruta || '.');
+      try { resultado = await usarHerramienta(nombre, args, repo, raiz); } catch (e) { resultado = `ERROR: ${e.message}`; }
+      const etiqueta = nombre === 'ejecutar' ? args.comando : nombre === 'traer' ? `${args.origen} -> ${args.destino}` : (args.ruta || '.');
       log({ tipo: 'herramienta', nombre, resumen: etiqueta, salida: resultado.slice(0, 600) });
       mensajes.push({ role: 'tool', tool_call_id: ll.id, content: resultado });
     }
@@ -206,7 +217,7 @@ function cabeceras(taller) {
   return h;
 }
 
-async function chat(taller, mensajes, temperatura = 0.7) {
+export async function chat(taller, mensajes, temperatura = 0.7) {
   const resp = await postJSON(`${taller.url}/chat/completions`, cabeceras(taller),
     { model: taller.modelo, messages: mensajes, temperature: temperatura }, (taller.timeoutMin || 30) * 60000);
   const msg = resp.choices?.[0]?.message || {};
@@ -239,7 +250,7 @@ export async function correrTexto({ encargo, taller, repo, log }) {
   return { ok: true, resumen: `texto en ${ruta}`, pasos: 1, tokens, assets: [ruta] };
 }
 
-function extraerJSON(texto) {
+export function extraerJSON(texto) {
   const limpio = texto.replace(/```(?:json)?/g, '');
   const i = limpio.indexOf('['), f = limpio.lastIndexOf(']');
   if (i < 0 || f < i) throw new Error('no encontre una lista JSON en la respuesta');

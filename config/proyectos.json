@@ -1,3 +1,7 @@
 {
-  "backrooms": { "repo": "/home/agente/gremio/backrooms" }
+  "backrooms": {
+    "raiz": "/home/agente/gremio/proyectos/backrooms",
+    "repo": "/home/agente/gremio/backrooms",
+    "plan": "planes/backrooms.json"
+  }
 }

@@ -1,383 +1,532 @@
-// Estudio del gremio: pagina + API. Tu y yo orquestamos; los modelos hacen las partes.
+// Gremio — estudio de mesas. Tu y yo orquestamos con un plan; el despachador reparte solo el computo.
 // Sin dependencias: node estudio/server.js
 import http from 'node:http';
 import fs from 'node:fs/promises';
-import { createReadStream } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { correrEncargo, correrTexto, correrPlan, correrImagen } from './runner.js';
+import { correrEncargo, chat, extraerJSON } from './runner.js';
 
 const sh = promisify(execFile);
 const AQUI = path.dirname(fileURLToPath(import.meta.url));
 const RAIZ = path.resolve(AQUI, '..');
-// datos (encargos y sellos) pueden vivir en otro repo, p. ej. guild-model-pool
-const GREMIO = path.resolve(process.env.GREMIO_DIR || RAIZ);
 const PUERTO = Number(process.env.PORT || 8095);
-const DIR_ENCARGOS = path.join(GREMIO, 'encargos');
-const DIR_SELLOS = path.join(GREMIO, 'sellos');
-const DIR_LOGS = path.join(AQUI, 'logs');
-
-// que tipo de trabajo hace cada oficio
-const TIPO = { programador: 'codigo', modelador: 'codigo', qa: 'codigo', guionista: 'texto', sonidista: 'texto', productor: 'plan', ilustrador: 'imagen' };
-const tipoDe = (e) => TIPO[e.oficio] || 'codigo';
-const TALLER_PARA = { codigo: 'llm', texto: 'llm', plan: 'llm', imagen: 'a1111' };
+const TICK_S = Number(process.env.GREMIO_TICK || 15);
+const REPOSO_MIN = Number(process.env.GREMIO_REPOSO_MIN || 10);   // sin trabajo -> se suelta la maquina
 
 const leerJSON = async (p, defecto) => { try { return JSON.parse(await fs.readFile(p, 'utf8')); } catch { return defecto; } };
 const escribirJSON = async (p, d) => { await fs.mkdir(path.dirname(p), { recursive: true }); await fs.writeFile(p, JSON.stringify(d, null, 2) + '\n'); };
+const ahora = () => new Date().toISOString();
+const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;   // comillas para shell
 
-const talleres = async () => (await leerJSON(path.join(RAIZ, 'config', 'talleres.json'), [])).map((t) => ({ tipo: 'llm', ...t }));
-const proyectos = () => leerJSON(path.join(RAIZ, 'config', 'proyectos.json'), {});
-const modelos = () => leerJSON(path.join(RAIZ, 'config', 'modelos.json'), []);
+const talleresCfg = () => leerJSON(path.join(RAIZ, 'config', 'talleres.json'), []);
+const proyectosCfg = () => leerJSON(path.join(RAIZ, 'config', 'proyectos.json'), {});
+const ARCH_ESTUDIO = path.join(AQUI, 'estado.json');
 
-async function todosLosEncargos() {
-  const out = [];
-  let dirs = [];
-  try { dirs = await fs.readdir(DIR_ENCARGOS, { withFileTypes: true }); } catch { return out; }
-  for (const d of dirs.filter((x) => x.isDirectory())) {
-    for (const f of await fs.readdir(path.join(DIR_ENCARGOS, d.name))) {
-      if (!f.endsWith('.json')) continue;
-      const e = await leerJSON(path.join(DIR_ENCARGOS, d.name, f), null);
-      if (e?.id) out.push({ ...e, tipo: tipoDe(e) });
-    }
-  }
-  return out.sort((a, b) => a.id.localeCompare(b.id));
+// ---------------- estado global y por proyecto ----------------
+async function estudio() { return leerJSON(ARCH_ESTUDIO, { fabrica: false, talleres: {} }); }
+async function guardarEstudio(e) { await escribirJSON(ARCH_ESTUDIO, e); }
+
+async function proyecto(pid) {
+  const cfg = (await proyectosCfg())[pid];
+  if (!cfg) throw new Error(`proyecto desconocido: ${pid}`);
+  const raiz = path.resolve(cfg.raiz);
+  const plan = await leerJSON(path.resolve(RAIZ, cfg.plan), null);
+  if (!plan) throw new Error(`no pude leer el plan ${cfg.plan}`);
+  const arch = path.join(raiz, '.gremio', 'estado.json');
+  const st = await leerJSON(arch, { mesas: {}, encargos: {}, extras: {} });
+  const mesas = plan.mesas.map((m) => ({
+    ...m,
+    tipo: m.tipo || 'texto',
+    carpeta: m.carpeta || m.id,
+    encargos: [...(m.encargos || []), ...((st.extras || {})[m.id] || [])].map((e) => ({ ...e, clave: `${m.id}/${e.id}` })),
+  }));
+  return { pid, cfg, raiz, repo: cfg.repo ? path.resolve(cfg.repo) : null, plan, mesas, st, arch, guardar: () => escribirJSON(arch, st) };
 }
-const rutaEncargo = (e) => path.join(DIR_ENCARGOS, e.proyecto, `${e.id}.json`);
-async function buscarEncargo(id) { return (await todosLosEncargos()).find((e) => e.id === id); }
-async function guardarEncargo(e) { const { tipo, ...resto } = e; await escribirJSON(rutaEncargo(e), resto); }
+const estMesa = (P, m) => (P.st.mesas[m.id] ||= { estado: 'activa' });
+const estEnc = (P, e) => (P.st.encargos[e.clave] ||= { estado: 'pendiente', intentos: [] });
 
-// ---- estado en memoria ----
-const ocupados = new Map();   // gpu -> encargoId  (talleres que comparten GPU no corren a la vez)
-const cancelar = new Set();
-const clientes = new Set();
-const gpuDe = (t) => t.gpu || t.id;
-
-function emitir(evento) {
-  const linea = `data: ${JSON.stringify(evento)}\n\n`;
-  for (const c of clientes) c.write(linea);
+// ---------------- talleres: lab-modelos de cada maquina ----------------
+const cacheLab = new Map();
+async function getJSON(url, ms = 4000) {
+  const r = await fetch(url, { signal: AbortSignal.timeout(ms) });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
 }
-
-// pregunta al taller si esta vivo y, si es llm, que modelo tiene cargado
-async function sondear(t) {
+async function infoLab(t, fresco = false) {
+  const c = cacheLab.get(t.id);
+  if (c && !fresco && Date.now() - c.t < 45000) return c.v;
+  let v;
   try {
-    const headers = {};
-    if (t.apiKeyEnv && process.env[t.apiKeyEnv]) headers.Authorization = `Bearer ${process.env[t.apiKeyEnv]}`;
-    const url = t.tipo === 'a1111' ? `${t.url}/sdapi/v1/options` : `${t.url}/models`;
-    const r = await fetch(url, { headers, signal: AbortSignal.timeout(2500) });
-    if (!r.ok) return { enLinea: false, cargado: null };
-    const j = await r.json().catch(() => ({}));
-    let cargado = null;
-    if (t.tipo === 'a1111') cargado = j.sd_model_checkpoint || null;
-    else {
-      const ids = [...(j.data || []).map((m) => m.id), ...(j.models || []).map((m) => m.name || m.model)].filter(Boolean);
-      cargado = ids[0] ? path.basename(String(ids[0])) : null;
+    const [e, g] = await Promise.all([getJSON(`${t.lab}/api/estado`), getJSON(`${t.lab}/api/gen/estado`).catch(() => ({}))]);
+    v = {
+      enLinea: true,
+      labCorriendo: !!(e.lab?.corriendo || g.estado?.corriendo || e.lab?.gen_corriendo),
+      ranking: e.ranking || [], locales: e.locales || [],
+      gen: (g.resultados || []).filter((x) => x.tipo === 'imagen'), enDisco: g.en_disco || {},
+      gpu: e.gpu || null,
+    };
+  } catch (err) { v = { enLinea: false, error: err.message, ranking: [], locales: [], gen: [], enDisco: {} }; }
+  cacheLab.set(t.id, { t: Date.now(), v });
+  return v;
+}
+
+// puntaje de un modelo de texto para una mesa: promedio ponderado de las suites del lab
+function puntajeLLM(r, criterio) {
+  const pesos = Object.entries(criterio || {});
+  if (!pesos.length) return r.prom || 0;
+  let s = 0, w = 0;
+  for (const [suite, peso] of pesos) { s += (r.suites?.[suite] ?? 0) * peso; w += peso; }
+  return w ? s / w : 0;
+}
+
+async function candidatos(mesa) {
+  const est = await estudio();
+  const out = [];
+  for (const t of await talleresCfg()) {
+    if (est.talleres[t.id]?.habilitado === false) continue;
+    const L = await infoLab(t);
+    if (!L.enLinea) continue;
+    if (mesa.tipo === 'imagen') {
+      for (const g of L.gen) {
+        if (!L.enDisco[g.id] || g.puntaje == null) continue;
+        if (mesa.modelos && !mesa.modelos.includes(g.id)) continue;
+        out.push({ taller: t.id, modelo: g.id, nombre: g.nombre || g.id, puntaje: g.puntaje, velocidad: g.seg_prom ? `${g.seg_prom}s/img` : '?' });
+      }
+    } else {
+      const mejor = new Map();
+      for (const r of L.ranking) {
+        if (!r.prom) continue;
+        const local = L.locales.find((l) => l.nombre === r.modelo || l.nombre === `${r.modelo}.gguf`);
+        if (!local) continue;
+        if (mesa.modelos && !mesa.modelos.some((x) => r.modelo.toLowerCase().includes(x.toLowerCase()))) continue;
+        const p = puntajeLLM(r, mesa.criterio);
+        const prev = mejor.get(r.modelo);
+        if (!prev || p > prev.puntaje) mejor.set(r.modelo, { taller: t.id, modelo: r.modelo, rel: local.rel, nombre: r.modelo.replace(/\.gguf$/, ''), puntaje: Math.round(p * 10) / 10, velocidad: r.tg128 && r.tg128 !== '?' ? `${r.tg128} t/s` : '?', gb: local.gb });
+      }
+      out.push(...mejor.values());
     }
-    return { enLinea: true, cargado };
-  } catch { return { enLinea: false, cargado: null }; }
-}
-
-const coincide = (m, cargado) => !!(cargado && m.gguf && cargado.includes(path.basename(m.gguf)));
-
-async function estado() {
-  const ts = await talleres();
-  const ms = await modelos();
-  const sondeos = await Promise.all(ts.map(sondear));
-  return {
-    talleres: ts.map((t, i) => ({
-      id: t.id, tipo: t.tipo, ctx: t.ctx, nota: t.nota || '', gpu: gpuDe(t),
-      enLinea: sondeos[i].enLinea, cargado: sondeos[i].cargado, puedeCambiar: !!t.cargar,
-      ocupadoCon: ocupados.get(gpuDe(t)) || null, acciones: (t.acciones || []).map((a) => a.nombre),
-      modelos: ms.filter((m) => m.taller === t.id).map((m) => ({ ...m, cargado: coincide(m, sondeos[i].cargado) })),
-      modeloFijo: t.modelo || null,
-    })),
-    proyectos: Object.keys(await proyectos()),
-    encargos: await todosLosEncargos(),
-  };
-}
-
-async function nuevoId(proyecto) {
-  const existentes = (await todosLosEncargos()).filter((e) => e.proyecto === proyecto);
-  const n = existentes.reduce((m, e) => Math.max(m, Number(e.id.split('-').pop()) || 0), -1) + 1;
-  return `${proyecto}-${String(n).padStart(4, '0')}`;
-}
-
-async function crearEncargo(body, extra = {}) {
-  const ps = await proyectos();
-  if (!ps[body.proyecto]) throw new Error(`proyecto desconocido: ${body.proyecto}`);
-  const deps = Array.isArray(body.depende_de) ? body.depende_de
-    : String(body.depende_de || '').split(/[\s,]+/).filter(Boolean);
-  const e = {
-    id: await nuevoId(body.proyecto),
-    proyecto: body.proyecto,
-    oficio: body.oficio || 'programador',
-    titulo: (body.titulo || '').trim() || 'sin titulo',
-    detalle: (body.detalle || '').trim(),
-    prioridad: Number(body.prioridad || 2),
-    depende_de: deps,
-    estado: 'pendiente',
-    asignado: null,
-    intentos: 0,
-    max_intentos: 3,
-    params: body.cantidad ? { cantidad: Number(body.cantidad) } : {},
-    ...extra,
-  };
-  await guardarEncargo(e);
-  return e;
-}
-
-async function commitear(repo, autor, mensaje) {
-  // nunca commitear dependencias ni builds (exclusion local, no toca el repo)
-  const excl = path.join(repo, '.git', 'info', 'exclude');
-  const actual = await fs.readFile(excl, 'utf8').catch(() => '');
-  const faltan = ['node_modules/', 'dist/', 'tools/shots/'].filter((x) => !actual.split('\n').includes(x));
-  if (faltan.length) await fs.appendFile(excl, (actual.endsWith('\n') || !actual ? '' : '\n') + faltan.join('\n') + '\n');
-  await sh('git', ['add', '-A'], { cwd: repo });
-  const a = ['-c', `user.name=${autor}`, '-c', `user.email=${autor.replace(/[^\w.-]/g, '_')}@gremio.local`];
-  await sh('git', [...a, 'commit', '-m', mensaje], { cwd: repo });
-  return (await sh('git', ['rev-parse', '--short', 'HEAD'], { cwd: repo })).stdout.trim();
-}
-
-// cambia el modelo de un taller (si sabe hacerlo) y espera a que este listo
-async function prepararModelo(t, m, log) {
-  if (!m || !m.gguf) return;
-  const antes = await sondear(t);
-  if (coincide(m, antes.cargado)) return;
-  if (!t.cargar) throw new Error(`${t.id} tiene cargado ${antes.cargado || '?'} y no sabe cambiar de modelo (falta "cargar" en talleres.json)`);
-  const cmd = t.cargar.replaceAll('{gguf}', m.gguf).replaceAll('{flags}', m.flags || '');
-  log({ tipo: 'modelo-cambio', texto: `cambiando ${t.id}: ${antes.cargado || '?'} -> ${path.basename(m.gguf)}` });
-  await sh('bash', ['-lc', cmd], { timeout: 120000 });
-  const limite = Date.now() + (t.cargaMin || 6) * 60000;
-  while (Date.now() < limite) {
-    await new Promise((r) => setTimeout(r, 5000));
-    const s = await sondear(t);
-    if (s.enLinea && coincide(m, s.cargado)) { log({ tipo: 'modelo-cambio', texto: `${m.id} listo en ${t.id}` }); return; }
   }
-  throw new Error(`el modelo ${m.id} no quedo listo en ${t.cargaMin || 6} min`);
+  out.sort((a, b) => b.puntaje - a.puntaje);
+  return out.slice(0, mesa.max_candidatos || 3);
 }
 
-async function correr(id, tallerId, modeloId, maxPasos) {
-  const e = await buscarEncargo(id);
-  if (!e) throw new Error('encargo no encontrado');
-  if (e.estado === 'borrador') throw new Error('es un borrador: apruebalo primero');
-  const todos = await todosLosEncargos();
-  const faltan = (e.depende_de || []).filter((d) => todos.find((x) => x.id === d)?.estado !== 'listo');
-  if (faltan.length) throw new Error(`espera a que esten listos: ${faltan.join(', ')}`);
-  const t = (await talleres()).find((x) => x.id === tallerId);
-  if (!t) throw new Error('taller no encontrado');
-  if (t.tipo !== TALLER_PARA[e.tipo]) throw new Error(`un encargo de ${e.tipo} no corre en un taller ${t.tipo}`);
-  const g = gpuDe(t);
-  if (ocupados.has(g)) throw new Error(`la GPU de ${t.id} esta ocupada con ${ocupados.get(g)}`);
-  const repo = (await proyectos())[e.proyecto]?.repo;
-  if (!repo) throw new Error(`proyecto sin repo configurado: ${e.proyecto}`);
-  const m = modeloId ? (await modelos()).find((x) => x.id === modeloId && x.taller === t.id) : null;
-  let nombre = m?.id || t.modelo;
-  if (!nombre) nombre = (await sondear(t)).cargado?.replace(/\.(gguf|safetensors|ckpt)$/i, '').replace(/\s*\[.*\]$/, '') || t.id;
-  const tallerUso = { ...t, modelo: nombre, ctx: m?.ctx || t.ctx };
+async function remoto(t, cmd, timeoutMs = 600000) {
+  const linea = t.remoto ? `${t.remoto} ${q(cmd)}` : cmd;
+  return sh('bash', ['-lc', linea], { timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 });
+}
 
-  ocupados.set(g, e.id);
-  Object.assign(e, { estado: 'en_curso', asignado: t.id, modelo: tallerUso.modelo, intentos: (e.intentos || 0) + 1 });
-  await guardarEncargo(e);
-  await fs.mkdir(DIR_LOGS, { recursive: true });
-  const archivoLog = path.join(DIR_LOGS, `${e.id}.jsonl`);
-  await fs.writeFile(archivoLog, '');
-  const inicio = Date.now();
+// ---------------- despachador ----------------
+const ocupados = new Map();     // tallerId -> { clave, desde }
+const repos = new Set();        // repos con un encargo de codigo corriendo
+const sesiones = new Map();     // tallerId -> { modelo (rel) | null, ultimoUso }
+const clientes = new Set();
+function emitir(ev) { const l = `data: ${JSON.stringify(ev)}\n\n`; for (const c of clientes) c.write(l); }
+
+const llaveCand = (c) => `${c.taller}|${c.modelo}`;
+
+let despachando = false;
+async function despachar() {
+  if (despachando) return;
+  despachando = true;
+  try { await despacharUnaVez(); } finally { despachando = false; }
+}
+
+async function despacharUnaVez() {
+  const est = await estudio();
+  if (!est.fabrica) return;
+  const ts = (await talleresCfg()).filter((t) => est.talleres[t.id]?.habilitado !== false);
+  const libres = [];
+  for (const t of ts) {
+    if (ocupados.has(t.id)) continue;
+    const L = await infoLab(t, true);
+    if (L.enLinea && !L.labCorriendo) libres.push(t);
+  }
+
+  // trabajo listo para correr: siguiente encargo pendiente de cada mesa activa
+  const listos = [];
+  for (const pid of Object.keys(await proyectosCfg())) {
+    let P; try { P = await proyecto(pid); } catch { continue; }
+    let cambios = false;
+    for (const m of P.mesas) {
+      const sm = estMesa(P, m);
+      if (sm.estado !== 'activa') continue;
+      if ((m.despues_de || []).some((d) => P.st.mesas[d]?.estado !== 'terminada')) continue;
+      const pend = m.encargos.find((e) => ['pendiente', 'corriendo'].includes(estEnc(P, e).estado));
+      if (!pend) { if (m.encargos.length) { sm.estado = 'terminada'; sm.motivo = null; cambios = true; emitir({ tipo: 'refrescar' }); } continue; }
+      const se = estEnc(P, pend);
+      if (se.estado === 'corriendo') continue;
+      if (m.tipo === 'codigo' && P.repo && repos.has(P.repo)) continue;
+      const cands = await candidatos(m);
+      const probados = new Set(se.intentos.map((i) => i.llave));
+      const sig = cands.find((c) => !probados.has(llaveCand(c)));
+      if (!sig) {
+        const ultimo = se.intentos.at(-1)?.motivo || (cands.length ? 'fallaron todos los candidatos' : 'no hay candidatos en linea para esta mesa');
+        se.estado = 'fallido';
+        Object.assign(sm, { estado: 'suspendida', motivo: `${pend.id}: ${ultimo}`, desde: ahora() });
+        cambios = true;
+        emitir({ tipo: 'mesa', proyecto: pid, mesa: m.id, texto: `mesa suspendida: ${sm.motivo}` });
+        continue;
+      }
+      listos.push({ P, m, e: pend, c: sig, cands, probados, ultima: sm.ultimaVez || '' });
+    }
+    if (cambios) await P.guardar();
+  }
+
+  // opciones de cada trabajo: su mejor candidato o uno alterno casi igual de bueno en otra maquina libre
+  const opciones = (x, t) => {
+    if (x.m.tipo === 'codigo' && x.P.repo && repos.has(x.P.repo)) return null;
+    if (x.c.taller === t.id) return { c: x.c, alterno: false };
+    const tol = x.m.tolerancia ?? 15;
+    const alt = x.cands.find((c) => c.taller === t.id && !x.probados.has(llaveCand(c)) && c.puntaje >= x.c.puntaje - tol);
+    return alt ? { c: alt, alterno: true } : null;
+  };
+  const asignar = (t, soloExclusivos) => {
+    const mios = [];
+    for (const x of listos) {
+      const o = opciones(x, t);
+      if (!o) continue;
+      if (soloExclusivos && libres.some((u) => u !== t && !ocupados.has(u.id) && opciones(x, u))) continue;
+      mios.push({ x, ...o });
+    }
+    if (!mios.length) return;
+    const cargado = sesiones.get(t.id)?.modelo;
+    // primero su mejor candidato; luego lo que usa el modelo ya cargado; luego la mesa que mas tiempo lleva esperando
+    mios.sort((a, b) => (a.alterno - b.alterno) || ((!!b.c.rel && b.c.rel === cargado) - (!!a.c.rel && a.c.rel === cargado)) || a.x.ultima.localeCompare(b.x.ultima));
+    const { x, c } = mios[0];
+    listos.splice(listos.indexOf(x), 1);
+    if (x.m.tipo === 'codigo' && x.P.repo) repos.add(x.P.repo);
+    ocupados.set(t.id, { clave: `${x.m.id}/${x.e.id}`, proyecto: x.P.pid, desde: ahora(), modelo: c.nombre });
+    correr(t, x.P.pid, x.m.id, x.e.id, c).catch((err) => console.error('correr:', err));
+  };
+  // 1) cada maquina toma primero lo que SOLO ella puede hacer; 2) luego se reparte lo demas
+  for (const t of libres) if (!ocupados.has(t.id)) asignar(t, true);
+  for (const t of libres) if (!ocupados.has(t.id)) asignar(t, false);
+
+  // maquinas en reposo: regresar su servicio normal
+  for (const t of ts) {
+    const s = sesiones.get(t.id);
+    if (s && !ocupados.has(t.id) && Date.now() - s.ultimoUso > REPOSO_MIN * 60000) await soltar(t);
+  }
+}
+
+async function soltar(t) {
+  try { await remoto(t, `${t.lab_dir || '~/lab'}/gremio-llm soltar`, 120000); emitir({ tipo: 'taller', taller: t.id, texto: 'maquina soltada (servicio normal de regreso)' }); }
+  catch (err) { emitir({ tipo: 'taller', taller: t.id, texto: `no pude soltar: ${(err.stderr || err.message).slice(0, 200)}` }); }
+  sesiones.delete(t.id);
+  cacheLab.delete(t.id);
+}
+
+function resumenAssets(P) {
+  // assets que otras mesas ya hicieron, para que el programador sepa que puede usar
+  const lineas = [];
+  for (const m of P.mesas) for (const e of m.encargos) {
+    const se = P.st.encargos[e.clave];
+    if (se?.estado === 'hecho' && se.resultado?.archivos?.length) lineas.push(`- ${m.nombre || m.id} / ${e.titulo}: ${se.resultado.archivos.join(', ')}`);
+  }
+  return lineas.join('\n');
+}
+
+async function correr(t, pid, mesaId, encId, cand) {
+  let P = await proyecto(pid);
+  const m = P.mesas.find((x) => x.id === mesaId);
+  const e = m.encargos.find((x) => x.id === encId);
+  const se = estEnc(P, e);
+  se.estado = 'corriendo';
+  Object.assign(estMesa(P, m), { ultimaVez: ahora() });
+  await P.guardar();
+
+  const dirLog = path.join(P.raiz, '.gremio', 'logs');
+  await fs.mkdir(dirLog, { recursive: true });
+  const archLog = path.join(dirLog, `${mesaId}__${encId}.jsonl`);
   let cola = Promise.resolve();
   const log = (ev) => {
-    const full = { encargo: e.id, taller: t.id, t: new Date().toISOString(), ...ev };
-    cola = cola.then(() => fs.appendFile(archivoLog, JSON.stringify(full) + '\n')).catch(() => {});
+    const full = { proyecto: pid, mesa: mesaId, encargo: encId, taller: t.id, t: ahora(), ...ev };
+    cola = cola.then(() => fs.appendFile(archLog, JSON.stringify(full) + '\n')).catch(() => {});
     emitir(full);
   };
-  log({ tipo: 'inicio', texto: `${t.id} (${tallerUso.modelo}) toma ${e.id} [${e.tipo}]: ${e.titulo}` });
+  log({ tipo: 'inicio', texto: `${cand.nombre} @ ${t.id} toma ${m.nombre || m.id} / ${e.titulo} (puntaje ${cand.puntaje})` });
   emitir({ tipo: 'refrescar' });
 
-  (async () => {
-    let r;
-    const cancelado = () => cancelar.has(e.id);
-    try {
-      if (t.antes) { log({ tipo: 'modelo-cambio', texto: `antes: ${t.antes}` }); await sh('bash', ['-lc', t.antes], { timeout: 180000 }); }
-      if (t.tipo === 'llm') await prepararModelo(t, m, log);
-      if (e.tipo === 'codigo') r = await correrEncargo({ encargo: e, taller: tallerUso, repo, maxPasos: Number(maxPasos) || 40, log, cancelado });
-      else if (e.tipo === 'texto') r = await correrTexto({ encargo: e, taller: tallerUso, repo, log });
-      else if (e.tipo === 'plan') r = await correrPlan({ encargo: e, taller: tallerUso, repo, log, existentes: todos.filter((x) => x.proyecto === e.proyecto) });
-      else if (e.tipo === 'imagen') r = await correrImagen({ encargo: e, taller: tallerUso, repo, log, cancelado });
-    } catch (err) {
-      r = { ok: false, motivo: err.message, pasos: 0, tokens: 0 };
-      log({ tipo: 'error', texto: err.message });
-    }
-
-    if (t.despues) {
-      try { log({ tipo: 'modelo-cambio', texto: `despues: ${t.despues}` }); await sh('bash', ['-lc', t.despues], { timeout: 180000 }); }
-      catch (err) { log({ tipo: 'error', texto: `despues: ${(err.stderr || err.message).slice(0, 200)}` }); }
-    }
-
-    // productor: sus propuestas entran como borradores
-    if (r.ok && r.propuestas) {
-      const creados = [];
-      for (const p of r.propuestas) {
-        const deps = (p.depende_de || []).map((i) => creados[i]).filter(Boolean);
-        const nuevo = await crearEncargo({ proyecto: e.proyecto, oficio: p.oficio, titulo: p.titulo, detalle: p.detalle, depende_de: deps },
-          { estado: 'borrador', planeado_por: e.id });
-        creados.push(nuevo.id);
-        log({ tipo: 'borrador', texto: `${nuevo.id} (${nuevo.oficio}) ${nuevo.titulo}` });
+  const inicio = Date.now();
+  let r;
+  try {
+    const destino = path.join(P.raiz, m.carpeta);
+    await fs.mkdir(destino, { recursive: true });
+    if (m.tipo === 'imagen') r = await trabajoImagen(t, P, m, e, cand, destino, log);
+    else {
+      const s = sesiones.get(t.id);
+      if (s?.modelo !== cand.rel) {
+        log({ tipo: 'modelo', texto: `cargando ${cand.rel} en ${t.id}...` });
+        await remoto(t, `${t.lab_dir || '~/lab'}/gremio-llm usar ${q(cand.rel)}`);
+        log({ tipo: 'modelo', texto: `${cand.nombre} listo` });
       }
+      sesiones.set(t.id, { modelo: cand.rel, ultimoUso: Date.now() });
+      const taller = { url: t.llm, modelo: cand.nombre, ctx: m.ctx || t.ctx || 32768, timeoutMin: t.timeoutMin || 30 };
+      if (m.tipo === 'codigo') r = await trabajoCodigo(taller, P, m, e, log);
+      else if (m.tipo === 'plan') r = await trabajoPlan(taller, P, m, e, log);
+      else r = await trabajoTexto(taller, P, m, e, destino, log);
     }
-
-    // sellos de cada asset junto al archivo
-    if (r.ok && r.assets) {
-      for (const ruta of r.assets) {
-        const extra = r.detalleAssets?.find((a) => a.ruta === ruta) || {};
-        await escribirJSON(path.join(repo, `${ruta}.sello.json`), {
-          encargo: e.id, miembro: tallerUso.modelo, taller: t.id, oficio: e.oficio, metodo: e.tipo,
-          prompt: extra.prompt || null, seed: extra.seed ?? null, estado: 'propuesto', fecha: new Date().toISOString(),
-        });
-      }
-    }
-
-    let commit = null;
-    if (r.ok && !r.propuestas) {
-      try {
-        commit = await commitear(repo, tallerUso.modelo, `[${e.oficio}] ${e.id}: ${e.titulo}`);
-        log({ tipo: 'commit', texto: `commit ${commit} firmado por ${tallerUso.modelo}` });
-      } catch (err) {
-        log({ tipo: 'error', texto: `commit: ${(err.stderr || err.message).slice(0, 300)}` });
-      }
-      // si el encargo genero un screenshot, mostrarlo en la bitacora
-      for (const f of ['tools/shots/main.png']) {
-        const st = await fs.stat(path.join(repo, f)).catch(() => null);
-        if (st && st.mtimeMs >= inicio) log({ tipo: 'asset', ruta: f, clase: 'imagen', texto: 'screenshot del encargo' });
-      }
-    }
-
-    await escribirJSON(path.join(DIR_SELLOS, `${e.id}.sello.json`), {
-      encargo: e.id, miembro: tallerUso.modelo, taller: t.id, oficio: e.oficio, metodo: `runner-gremio/${e.tipo}`,
-      ok: r.ok, motivo: r.motivo || null, resumen: r.resumen || null, commit, assets: r.assets || [],
-      pasos: r.pasos, tokens: r.tokens, costo_usd: 0,
-      duracion_s: Math.round((Date.now() - inicio) / 1000), fecha: new Date().toISOString(),
-    });
-    const actual = (await buscarEncargo(e.id)) || e;
-    actual.estado = r.ok ? (r.propuestas ? 'listo' : 'revision') : (cancelado() ? 'pendiente' : 'fallido');
-    await guardarEncargo(actual);
-    cancelar.delete(e.id);
-    ocupados.delete(g);
-    log({ tipo: 'terminado', ok: r.ok, texto: r.ok ? `${r.resumen || 'listo'} (${r.pasos} pasos)` : `fallo: ${r.motivo}` });
-    emitir({ tipo: 'refrescar' });
-  })();
-  return e;
-}
-
-// ---- assets del proyecto (galeria) ----
-async function repoDe(proyecto) {
-  const repo = (await proyectos())[proyecto]?.repo;
-  if (!repo) throw new Error('proyecto desconocido');
-  return repo;
-}
-function rutaSegura(repo, rel) {
-  const abs = path.resolve(repo, rel);
-  if (!abs.startsWith(repo + path.sep)) throw new Error('ruta fuera del repo');
-  return abs;
-}
-async function listarAssets(proyecto) {
-  const repo = await repoDe(proyecto);
-  const out = [];
-  for (const clase of ['img', 'texto']) {
-    const dir = path.join(repo, 'assets', clase);
-    let archivos = [];
-    try { archivos = await fs.readdir(dir); } catch { continue; }
-    for (const f of archivos.filter((x) => !x.endsWith('.sello.json')).sort()) {
-      const ruta = `assets/${clase}/${f}`;
-      const sello = await leerJSON(path.join(repo, `${ruta}.sello.json`), {});
-      out.push({ ruta, clase: clase === 'img' ? 'imagen' : 'texto', sello });
-    }
+  } catch (err) {
+    r = { ok: false, motivo: (err.stderr || err.message || String(err)).toString().trim().split('\n').slice(-2).join(' ').slice(0, 300) };
+    log({ tipo: 'error', texto: r.motivo });
   }
-  return out;
-}
-const MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.md': 'text/plain; charset=utf-8', '.txt': 'text/plain; charset=utf-8' };
 
-// ---- HTTP ----
-function json(res, code, data) { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(data)); }
+  // releer por si algo cambio mientras corria
+  P = await proyecto(pid);
+  const se2 = estEnc(P, m.encargos.find((x) => x.id === encId) || e);
+  se2.intentos.push({ llave: llaveCand(cand), taller: t.id, modelo: cand.nombre, ok: r.ok, motivo: r.motivo || null, fecha: ahora(), seg: Math.round((Date.now() - inicio) / 1000) });
+  if (r.ok) {
+    se2.estado = 'hecho';
+    se2.resultado = { archivos: r.archivos || [], resumen: r.resumen || '', modelo: cand.nombre, taller: t.id, commit: r.commit || null };
+    Object.assign(estMesa(P, m), { ultimo: { encargo: encId, titulo: e.titulo, ...se2.resultado, fecha: ahora() } });
+  } else {
+    se2.estado = 'pendiente';      // el despachador prueba el siguiente candidato o suspende la mesa
+  }
+  await P.guardar();
+  if (m.tipo === 'codigo' && P.repo) repos.delete(P.repo);
+  ocupados.delete(t.id);
+  const s = sesiones.get(t.id); if (s) s.ultimoUso = Date.now();
+  log({ tipo: 'terminado', ok: r.ok, texto: r.ok ? (r.resumen || 'hecho') : `fallo con ${cand.nombre}: ${r.motivo}` });
+  emitir({ tipo: 'refrescar' });
+  setTimeout(() => despachar().catch(() => {}), 1000);
+}
+
+// ---------------- tipos de trabajo ----------------
+async function leerDesign(P) {
+  const ruta = P.plan.design ? path.resolve(P.repo || P.raiz, P.plan.design) : null;
+  return ruta ? fs.readFile(ruta, 'utf8').catch(() => '') : '';
+}
+
+async function trabajoTexto(taller, P, m, e, destino, log) {
+  const design = await leerDesign(P);
+  const previos = m.encargos.filter((x) => P.st.encargos[x.clave]?.estado === 'hecho').map((x) => x.titulo).join(', ');
+  const { texto, tokens } = await chat(taller, [
+    { role: 'system', content: [
+      `Eres la mesa "${m.nombre || m.id}" del gremio, proyecto "${P.pid}". ${m.objetivo || ''}`,
+      'Escribe en espanol. Responde SOLO con el contenido pedido en Markdown, sin explicar lo que haces.',
+      previos ? `Esta mesa ya hizo: ${previos}. Mantente coherente con eso.` : '',
+      '', '## DESIGN.md', design,
+    ].join('\n') },
+    { role: 'user', content: `${e.titulo}\n\n${e.detalle}` },
+  ]);
+  log({ tipo: 'contexto', tokens, ctx: taller.ctx });
+  if (!texto || texto.length < 20) return { ok: false, motivo: 'el modelo no devolvio texto util' };
+  const nombre = `${e.id}.md`;
+  await fs.writeFile(path.join(destino, nombre), texto + '\n');
+  await escribirJSON(path.join(destino, `${nombre}.sello.json`), { mesa: m.id, encargo: e.id, miembro: taller.modelo, fecha: ahora() });
+  const rel = path.join(m.carpeta, nombre);
+  log({ tipo: 'asset', clase: 'texto', ruta: rel, texto: texto.slice(0, 1200) });
+  return { ok: true, archivos: [rel], resumen: `texto en ${rel}` };
+}
+
+async function trabajoImagen(t, P, m, e, cand, destino, log) {
+  const cantidad = Math.min(Math.max(Number(e.cantidad || m.cantidad || 2), 1), 6);
+  const prompt = [m.estilo, e.detalle].filter(Boolean).join(', ');
+  const archivos = [];
+  let ultimoError = '';
+  for (let n = 1; n <= cantidad; n++) {
+    log({ tipo: 'paso', paso: n, maxPasos: cantidad });
+    const cmd = `python3 ${t.lab_dir || '~/lab'}/gremio-imagen.py --modelo ${q(cand.modelo)} --prompt ${q(prompt)}` +
+      (m.negativo ? ` --negativo ${q(m.negativo)}` : '') + ` --ancho ${m.ancho || 768} --alto ${m.alto || 768}`;
+    let res;
+    try { res = JSON.parse((await remoto(t, cmd, 30 * 60000)).stdout.trim().split('\n').pop()); }
+    catch (err) { const o = (err.stdout || '').trim().split('\n').pop(); try { res = JSON.parse(o); } catch { res = { ok: false, error: (err.stderr || err.message).slice(0, 200) }; } }
+    if (!res.ok) { ultimoError = res.error; log({ tipo: 'error', texto: res.error }); if (/ocupado/.test(res.error || '')) break; continue; }
+    const nombre = `${e.id}-${Date.now().toString(36)}-${n}.png`;
+    await fs.writeFile(path.join(destino, nombre), Buffer.from(res.png, 'base64'));
+    await escribirJSON(path.join(destino, `${nombre}.sello.json`), { mesa: m.id, encargo: e.id, miembro: cand.modelo, prompt, seed: res.seed, segundos: res.segundos, config: res.config, fecha: ahora() });
+    const rel = path.join(m.carpeta, nombre);
+    archivos.push(rel);
+    log({ tipo: 'asset', clase: 'imagen', ruta: rel, texto: `seed ${res.seed} · ${res.segundos}s` });
+  }
+  // el llama-server del gremio (si habia) se apago para liberar VRAM
+  const s = sesiones.get(t.id); if (s) { s.modelo = null; s.ultimoUso = Date.now(); }
+  if (!archivos.length) return { ok: false, motivo: ultimoError || 'no se genero ninguna imagen' };
+  return { ok: true, archivos, resumen: `${archivos.length} imagenes en ${m.carpeta}` };
+}
+
+async function trabajoCodigo(taller, P, m, e, log) {
+  if (!P.repo) return { ok: false, motivo: 'el proyecto no tiene repo de codigo' };
+  const encargo = { id: `${m.id}/${e.id}`, oficio: m.nombre || m.id, proyecto: P.pid, titulo: e.titulo, detalle: e.detalle };
+  const r = await correrEncargo({ encargo, taller, repo: P.repo, raiz: P.raiz, assets: resumenAssets(P), maxPasos: e.max_pasos || m.max_pasos || 40, log, cancelado: () => false });
+  if (r.ok && existsSync(path.join(P.repo, '.git'))) {
+    try {
+      const excl = path.join(P.repo, '.git', 'info', 'exclude');
+      const act = await fs.readFile(excl, 'utf8').catch(() => '');
+      const faltan = ['node_modules/', 'dist/', 'tools/shots/'].filter((x) => !act.split('\n').includes(x));
+      if (faltan.length) await fs.appendFile(excl, (act && !act.endsWith('\n') ? '\n' : '') + faltan.join('\n') + '\n');
+      await sh('git', ['add', '-A'], { cwd: P.repo });
+      const a = ['-c', `user.name=${taller.modelo}`, '-c', `user.email=${taller.modelo.replace(/[^\w.-]/g, '_')}@gremio.local`];
+      await sh('git', [...a, 'commit', '-m', `[${m.id}] ${e.titulo}`], { cwd: P.repo });
+      r.commit = (await sh('git', ['rev-parse', '--short', 'HEAD'], { cwd: P.repo })).stdout.trim();
+      log({ tipo: 'commit', texto: `commit ${r.commit} firmado por ${taller.modelo}` });
+    } catch (err) { log({ tipo: 'error', texto: `commit: ${(err.stderr || err.message).slice(0, 200)}` }); }
+  }
+  return r;
+}
+
+// productor: agrega encargos a las otras mesas (automatico, sin aprobacion)
+async function trabajoPlan(taller, P, m, e, log) {
+  const design = await leerDesign(P);
+  const mesas = P.mesas.filter((x) => x.id !== m.id).map((x) => `- ${x.id} (${x.tipo}): ${x.objetivo || x.nombre || ''} · ya tiene: ${x.encargos.map((y) => y.titulo).join('; ') || 'nada'}`).join('\n');
+  const { texto, tokens } = await chat(taller, [
+    { role: 'system', content: [
+      `Eres el productor del gremio para "${P.pid}". Repartes trabajo nuevo entre las mesas existentes.`,
+      'Cada encargo debe ser chico (un modelo local lo termina en menos de 30 pasos), concreto y verificable.',
+      'Para mesas de imagen, el detalle es la descripcion visual (se usa como prompt, en ingles).',
+      'Responde SOLO una lista JSON: [{"mesa":"id","titulo":"...","detalle":"..."}]',
+      '', '## Mesas', mesas, '', '## DESIGN.md', design,
+    ].join('\n') },
+    { role: 'user', content: `${e.titulo}\n\n${e.detalle}` },
+  ], 0.4);
+  log({ tipo: 'contexto', tokens, ctx: taller.ctx });
+  let lista;
+  try { lista = extraerJSON(texto); } catch (err) { return { ok: false, motivo: err.message }; }
+  const validas = new Set(P.mesas.map((x) => x.id));
+  let n = 0;
+  for (const it of lista.slice(0, 20)) {
+    if (!validas.has(it.mesa) || it.mesa === m.id || !it.titulo || !it.detalle) continue;
+    const id = `p${Date.now().toString(36)}${n}`;
+    ((P.st.extras ||= {})[it.mesa] ||= []).push({ id, titulo: it.titulo, detalle: it.detalle, de: `${m.id}/${e.id}` });
+    const sm = estMesa(P, P.mesas.find((x) => x.id === it.mesa));
+    if (sm.estado === 'terminada') sm.estado = 'activa';
+    n++;
+    log({ tipo: 'asset', clase: 'texto', texto: `+ ${it.mesa}: ${it.titulo}` });
+  }
+  await P.guardar();
+  if (!n) return { ok: false, motivo: 'no propuso encargos validos' };
+  return { ok: true, resumen: `${n} encargos repartidos` };
+}
+
+// ---------------- vista ----------------
+async function vista() {
+  const est = await estudio();
+  const ts = await talleresCfg();
+  const talleres = await Promise.all(ts.map(async (t) => {
+    const L = await infoLab(t);
+    return { id: t.id, nota: t.nota || '', enLinea: L.enLinea, labCorriendo: !!L.labCorriendo, gpu: L.gpu,
+      habilitado: est.talleres[t.id]?.habilitado !== false, ocupado: ocupados.get(t.id) || null,
+      sesion: sesiones.has(t.id) ? { modelo: sesiones.get(t.id).modelo } : null };
+  }));
+  const proyectos = [];
+  for (const pid of Object.keys(await proyectosCfg())) {
+    let P; try { P = await proyecto(pid); } catch (err) { proyectos.push({ id: pid, error: err.message, mesas: [] }); continue; }
+    const mesas = [];
+    for (const m of P.mesas) {
+      const sm = P.st.mesas[m.id] || { estado: 'activa' };
+      const ests = m.encargos.map((e) => P.st.encargos[e.clave]?.estado || 'pendiente');
+      const enCurso = [...ocupados.values()].find((o) => o.proyecto === pid && o.clave.startsWith(`${m.id}/`));
+      const bloqueada = (m.despues_de || []).filter((d) => P.st.mesas[d]?.estado !== 'terminada');
+      mesas.push({ id: m.id, nombre: m.nombre || m.id, tipo: m.tipo, objetivo: m.objetivo || '', carpeta: m.carpeta,
+        estado: enCurso ? 'trabajando' : (sm.estado === 'activa' && bloqueada.length ? 'esperando' : sm.estado),
+        motivo: sm.motivo || (bloqueada.length ? `espera a: ${bloqueada.join(', ')}` : null),
+        progreso: { hechos: ests.filter((x) => x === 'hecho').length, total: ests.length, fallidos: ests.filter((x) => x === 'fallido').length },
+        actual: enCurso || null, ultimo: sm.ultimo || null, candidatos: await candidatos(m) });
+    }
+    proyectos.push({ id: pid, nombre: P.plan.nombre || pid, mesas });
+  }
+  return { fabrica: est.fabrica, talleres, proyectos, tick: TICK_S };
+}
+
+async function detalleMesa(pid, mid) {
+  const P = await proyecto(pid);
+  const m = P.mesas.find((x) => x.id === mid);
+  if (!m) throw new Error('mesa no encontrada');
+  return { ...m, estado: P.st.mesas[m.id] || { estado: 'activa' }, candidatos: await candidatos(m),
+    encargos: m.encargos.map((e) => ({ ...e, ...(P.st.encargos[e.clave] || { estado: 'pendiente', intentos: [] }) })) };
+}
+
+// ---------------- HTTP ----------------
+const MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.md': 'text/plain; charset=utf-8', '.txt': 'text/plain; charset=utf-8' };
+function json(res, code, d) { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(d)); }
 async function cuerpo(req) { let s = ''; for await (const c of req) s += c; return s ? JSON.parse(s) : {}; }
 
 http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
+  const M = req.method;
+  let k;
   try {
-    if (req.method === 'GET' && (p === '/' || p === '/index.html')) {
+    if (M === 'GET' && (p === '/' || p === '/index.html')) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(await fs.readFile(path.join(AQUI, 'public', 'index.html')));
     }
-    if (req.method === 'GET' && p === '/api/estado') return json(res, 200, await estado());
-    if (req.method === 'GET' && p === '/api/eventos') {
+    if (M === 'GET' && p === '/api/estado') return json(res, 200, await vista());
+    if (M === 'GET' && p === '/api/eventos') {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
-      res.write(': hola\n\n');
-      clientes.add(res);
+      res.write(': hola\n\n'); clientes.add(res);
       const ping = setInterval(() => res.write(': ping\n\n'), 20000);
       req.on('close', () => { clearInterval(ping); clientes.delete(res); });
       return;
     }
-    if (req.method === 'POST' && p === '/api/encargos') return json(res, 200, await crearEncargo(await cuerpo(req)));
-
-    const mAssets = p.match(/^\/api\/assets\/([\w-]+)$/);
-    if (mAssets && req.method === 'GET') return json(res, 200, await listarAssets(mAssets[1]));
-    if (mAssets && req.method === 'POST') {
-      const b = await cuerpo(req);
-      const repo = await repoDe(mAssets[1]);
-      const rs = rutaSegura(repo, `${b.ruta}.sello.json`);
-      const sello = await leerJSON(rs, {});
-      sello.estado = b.estado;
-      await escribirJSON(rs, sello);
-      return json(res, 200, sello);
+    if (M === 'POST' && p === '/api/fabrica') {
+      const b = await cuerpo(req); const est = await estudio();
+      est.fabrica = !!b.encendida; await guardarEstudio(est);
+      emitir({ tipo: 'fabrica', texto: est.fabrica ? 'fabrica encendida' : 'fabrica apagada' }); emitir({ tipo: 'refrescar' });
+      if (est.fabrica) despachar().catch(() => {});
+      else for (const t of await talleresCfg()) if (sesiones.has(t.id) && !ocupados.has(t.id)) await soltar(t);
+      return json(res, 200, { fabrica: est.fabrica });
     }
-    const mArch = p.match(/^\/api\/archivo\/([\w-]+)$/);
-    if (mArch && req.method === 'GET') {
-      const abs = rutaSegura(await repoDe(mArch[1]), url.searchParams.get('ruta') || '');
+    if ((k = p.match(/^\/api\/talleres\/([\w-]+)(\/soltar)?$/)) && M === 'POST') {
+      const t = (await talleresCfg()).find((x) => x.id === k[1]);
+      if (!t) return json(res, 404, { error: 'taller no encontrado' });
+      if (k[2]) { if (ocupados.has(t.id)) return json(res, 400, { error: 'esta trabajando' }); await soltar(t); return json(res, 200, { ok: true }); }
+      const b = await cuerpo(req); const est = await estudio();
+      (est.talleres[t.id] ||= {}).habilitado = !!b.habilitado; await guardarEstudio(est);
+      emitir({ tipo: 'refrescar' }); return json(res, 200, est.talleres[t.id]);
+    }
+    if ((k = p.match(/^\/api\/mesas\/([\w-]+)\/([\w-]+)$/))) {
+      if (M === 'GET') return json(res, 200, await detalleMesa(k[1], k[2]));
+      if (M === 'POST') {
+        const b = await cuerpo(req); const P = await proyecto(k[1]);
+        const m = P.mesas.find((x) => x.id === k[2]); if (!m) return json(res, 404, { error: 'mesa no encontrada' });
+        const sm = estMesa(P, m);
+        if (b.estado === 'activa') {            // reanudar: los fallidos vuelven a intentarse desde el primer candidato
+          for (const e of m.encargos) { const se = P.st.encargos[e.clave]; if (se?.estado === 'fallido') { se.estado = 'pendiente'; se.intentos = []; } }
+          Object.assign(sm, { estado: 'activa', motivo: null });
+        } else if (b.estado === 'pausada') Object.assign(sm, { estado: 'pausada' });
+        await P.guardar(); emitir({ tipo: 'refrescar' });
+        if (b.estado === 'activa') despachar().catch(() => {});
+        return json(res, 200, sm);
+      }
+    }
+    if ((k = p.match(/^\/api\/mesas\/([\w-]+)\/([\w-]+)\/encargos$/)) && M === 'POST') {
+      const b = await cuerpo(req); const P = await proyecto(k[1]);
+      const m = P.mesas.find((x) => x.id === k[2]); if (!m) return json(res, 404, { error: 'mesa no encontrada' });
+      if (!b.titulo || !b.detalle) return json(res, 400, { error: 'falta titulo o detalle' });
+      const e = { id: `u${Date.now().toString(36)}`, titulo: b.titulo, detalle: b.detalle, ...(b.cantidad ? { cantidad: Number(b.cantidad) } : {}) };
+      ((P.st.extras ||= {})[m.id] ||= []).push(e);
+      const sm = estMesa(P, m); if (sm.estado === 'terminada') sm.estado = 'activa';
+      await P.guardar(); emitir({ tipo: 'refrescar' }); despachar().catch(() => {});
+      return json(res, 200, e);
+    }
+    if ((k = p.match(/^\/api\/encargos\/([\w-]+)\/([\w-]+)\/([\w-]+)\/rehacer$/)) && M === 'POST') {
+      const P = await proyecto(k[1]); const se = P.st.encargos[`${k[2]}/${k[3]}`];
+      if (se && se.estado !== 'corriendo') { se.estado = 'pendiente'; se.intentos = []; }
+      const m = P.mesas.find((x) => x.id === k[2]); const sm = m && estMesa(P, m);
+      if (sm && sm.estado === 'terminada') sm.estado = 'activa';
+      await P.guardar(); emitir({ tipo: 'refrescar' }); despachar().catch(() => {});
+      return json(res, 200, { ok: true });
+    }
+    if ((k = p.match(/^\/api\/log\/([\w-]+)\/([\w-]+)\/([\w-]+)$/)) && M === 'GET') {
+      const P = await proyecto(k[1]);
+      const txt = await fs.readFile(path.join(P.raiz, '.gremio', 'logs', `${k[2]}__${k[3]}.jsonl`), 'utf8').catch(() => '');
+      return json(res, 200, txt.split('\n').filter(Boolean).map((l) => JSON.parse(l)));
+    }
+    if ((k = p.match(/^\/api\/archivo\/([\w-]+)$/)) && M === 'GET') {
+      const P = await proyecto(k[1]);
+      const abs = path.resolve(P.raiz, url.searchParams.get('ruta') || '');
+      if (!abs.startsWith(P.raiz + path.sep)) return json(res, 400, { error: 'ruta fuera del proyecto' });
       await fs.access(abs);
-      res.writeHead(200, { 'Content-Type': MIME[path.extname(abs).toLowerCase()] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
+      res.writeHead(200, { 'Content-Type': MIME[path.extname(abs).toLowerCase()] || 'application/octet-stream' });
       return createReadStream(abs).pipe(res);
     }
-
-    const ma = p.match(/^\/api\/talleres\/([\w-]+)\/accion$/);
-    if (ma && req.method === 'POST') {
-      const b = await cuerpo(req);
-      const t = (await talleres()).find((x) => x.id === ma[1]);
-      const a = t?.acciones?.find((x) => x.nombre === b.nombre);
-      if (!a) return json(res, 404, { error: 'accion no encontrada' });
-      emitir({ tipo: 'accion', taller: t.id, t: new Date().toISOString(), texto: `${a.nombre}: ${a.cmd}` });
-      try {
-        const r = await sh('bash', ['-lc', a.cmd], { timeout: 60000 });
-        const salida = (r.stdout + r.stderr).trim().slice(0, 1000);
-        emitir({ tipo: 'accion', taller: t.id, t: new Date().toISOString(), texto: `ok ${a.nombre}${salida ? ': ' + salida : ''}` });
-        return json(res, 200, { ok: true, salida });
-      } catch (err) {
-        const salida = ((err.stdout || '') + (err.stderr || err.message)).trim().slice(0, 1000);
-        emitir({ tipo: 'accion', taller: t.id, t: new Date().toISOString(), texto: `fallo ${a.nombre}: ${salida}` });
-        return json(res, 200, { ok: false, salida });
-      }
-    }
-
-    const m = p.match(/^\/api\/encargos\/([\w-]+)\/(\w+)$/);
-    if (m) {
-      const [, id, accion] = m;
-      if (req.method === 'GET' && accion === 'log') {
-        const txt = await fs.readFile(path.join(DIR_LOGS, `${id}.jsonl`), 'utf8').catch(() => '');
-        return json(res, 200, txt.split('\n').filter(Boolean).map((l) => JSON.parse(l)));
-      }
-      if (req.method === 'POST' && accion === 'correr') { const b = await cuerpo(req); return json(res, 200, await correr(id, b.taller, b.modelo, b.maxPasos)); }
-      if (req.method === 'POST' && accion === 'cancelar') { cancelar.add(id); return json(res, 200, { ok: true }); }
-      if (req.method === 'POST' && (accion === 'estado' || accion === 'editar')) {
-        const b = await cuerpo(req);
-        const e = await buscarEncargo(id);
-        if (!e) return json(res, 404, { error: 'no encontrado' });
-        if (accion === 'estado') e.estado = b.estado;
-        else for (const k of ['titulo', 'detalle', 'oficio']) if (typeof b[k] === 'string') e[k] = b[k];
-        await guardarEncargo(e);
-        emitir({ tipo: 'refrescar' });
-        return json(res, 200, e);
-      }
-    }
+    if (M === 'POST' && p === '/api/despachar') { await despachar(); return json(res, 200, { ok: true }); }
     json(res, 404, { error: 'no encontrado' });
-  } catch (err) {
-    json(res, 400, { error: err.message });
-  }
-}).listen(PUERTO, '0.0.0.0', () => console.log(`estudio del gremio en http://0.0.0.0:${PUERTO} · datos en ${GREMIO}`));
+  } catch (err) { json(res, 400, { error: err.message }); }
+}).listen(PUERTO, '0.0.0.0', () => console.log(`gremio · estudio de mesas en http://0.0.0.0:${PUERTO}`));
+
+setInterval(() => despachar().catch((err) => console.error('despachar:', err.message)), TICK_S * 1000);

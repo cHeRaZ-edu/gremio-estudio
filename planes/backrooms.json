@@ -1,0 +1,133 @@
+{
+  "nombre": "Backrooms",
+  "design": "DESIGN.md",
+  "mesas": [
+    {
+      "id": "guion",
+      "nombre": "Guion · intro y notas",
+      "tipo": "texto",
+      "carpeta": "guion",
+      "objetivo": "Escribe los textos del juego: la intro que cuenta que le paso al personaje, las notas que encuentra y la pista de la foto.",
+      "criterio": { "instrucciones": 2, "traduccion": 1, "contexto": 1 },
+      "encargos": [
+        { "id": "intro", "titulo": "Texto de la intro", "detalle": "6 tarjetas de texto cortas (maximo 2 lineas cada una) para la intro sin video. Cuentan como el personaje desaparecio: salio en bici una tarde, la bici aparecio tirada en la calle, nadie lo volvio a ver. Tono frio, de reporte o recuerdo. Formato: una lista numerada 1 a 6, una tarjeta por numero, y debajo de cada una entre corchetes la imagen que la acompana: [bici], [calle], [cartel], [pasillo]." },
+        { "id": "notas", "titulo": "Notas encontradas", "detalle": "5 notas cortas que el jugador encuentra en los cuartos, escritas por otras personas que quedaron atrapadas. Cada una de 2 a 4 lineas, con titulo. Una debe mencionar el agua de almendras y otra advertir de la entidad de cables. Sin explicar las reglas del juego directamente." },
+        { "id": "foto", "titulo": "La foto de la pista", "detalle": "Describe en 4 lineas la foto que el jugador encuentra: que se ve en ella, que numero aparece (elige un numero de 3 digitos) y una frase escrita a mano en el reverso. Termina con una linea 'NUMERO: XXX' con el numero elegido." }
+      ]
+    },
+    {
+      "id": "niveles",
+      "nombre": "Niveles · descripcion",
+      "tipo": "texto",
+      "carpeta": "niveles",
+      "objetivo": "Describe los niveles con reglas concretas que un programador pueda convertir en codigo.",
+      "criterio": { "instrucciones": 2, "razonamiento": 1, "contexto": 1 },
+      "encargos": [
+        { "id": "level0", "titulo": "Level 0: como es", "detalle": "Describe el Level 0: ambiente, luz, sonido, que hace sentir y que cosas raras pasan (fluorescentes que parpadean, pasillos que no llevan a nada). Maximo 25 lineas." },
+        { "id": "reglas", "titulo": "Reglas de generacion", "detalle": "Convierte el Level 0 en reglas numericas para un generador por grid: tamano de celda en metros, probabilidad de pared por borde, probabilidad de pilar, cada cuantas celdas un fluorescente, porcentaje de fluorescentes que parpadean, cada cuantos metros cuadrados aparece un objeto (agua de almendras, pastillas, nota) y cuantas puertas de emergencia por cada 100 x 100 m. Formato: tabla Markdown parametro | valor | por que." },
+        { "id": "salida", "titulo": "Puertas y salida", "detalle": "Define como se distribuyen las puertas de emergencia, como se distingue la real por el numero de la foto (donde esta escrito el numero en la puerta) y que pasa al abrir una falsa. Reglas concretas, maximo 15 lineas." }
+      ]
+    },
+    {
+      "id": "arte-intro",
+      "nombre": "Arte · imagenes de la intro",
+      "tipo": "imagen",
+      "carpeta": "arte/intro",
+      "estilo": "photorealistic 35mm film photo, overcast afternoon, muted colors, slight grain, found footage, no people, no text",
+      "negativo": "cartoon, anime, illustration, watermark, text, people",
+      "ancho": 768, "alto": 432,
+      "cantidad": 2,
+      "encargos": [
+        { "id": "bici", "titulo": "Bici tirada en la calle", "detalle": "a bicycle lying on its side in an empty suburban street, front wheel slightly bent, long shadows" },
+        { "id": "calle", "titulo": "Calle vacia", "detalle": "an empty residential street at dusk, parked cars, flickering street lamp, quiet and unsettling" },
+        { "id": "cartel", "titulo": "Cartel de desaparecido", "detalle": "a weathered missing person poster taped to a wooden utility pole, rain stains, the face area blurred and unreadable" },
+        { "id": "pasillo", "titulo": "Primer vistazo de los backrooms", "detalle": "endless yellow office hallway, damp beige carpet, buzzing fluorescent ceiling lights, liminal space, empty" }
+      ]
+    },
+    {
+      "id": "arte-entidades",
+      "nombre": "Arte · entidades",
+      "tipo": "imagen",
+      "carpeta": "arte/entidades",
+      "estilo": "dark horror concept art, liminal space, sickly yellow fluorescent light, full body, centered, plain dark background",
+      "negativo": "gore, blood, text, watermark, cute",
+      "ancho": 512, "alto": 768,
+      "cantidad": 3,
+      "encargos": [
+        { "id": "cables", "titulo": "Entidad de cables", "detalle": "a creature made of tangled black electrical cables and wires shaped like a crouching humanoid, sparks at the cable ends" },
+        { "id": "cara", "titulo": "Entidad de la cara", "detalle": "a pale smooth humanoid face floating in darkness, too wide smile, empty eyes, no body, uncanny" }
+      ]
+    },
+    {
+      "id": "texturas",
+      "nombre": "Diseno · texturas",
+      "tipo": "imagen",
+      "carpeta": "texturas",
+      "estilo": "seamless tileable texture, flat even lighting, top-down orthographic view, no shadows, photographic detail",
+      "negativo": "perspective, objects, text, watermark, vignette",
+      "ancho": 512, "alto": 512,
+      "cantidad": 2,
+      "encargos": [
+        { "id": "alfombra", "titulo": "Alfombra humeda", "detalle": "old damp beige-brown office carpet with subtle stains" },
+        { "id": "pared", "titulo": "Papel tapiz amarillo", "detalle": "pale mono-yellow wallpaper with a faint repeating vertical pattern, slightly dirty" },
+        { "id": "techo", "titulo": "Plafones del techo", "detalle": "white acoustic ceiling tiles with grey grid, some tiles stained yellow" },
+        { "id": "puerta", "titulo": "Puerta de emergencia", "detalle": "front view of a grey metal emergency exit door, flat, worn paint" }
+      ]
+    },
+    {
+      "id": "dev-mundo",
+      "nombre": "Desarrollo · cuartos",
+      "tipo": "codigo",
+      "objetivo": "Generacion de los cuartos infinitos en three.js.",
+      "criterio": { "codigo": 2, "agente": 2, "trabajo": 1, "instrucciones": 1 },
+      "max_pasos": 40,
+      "encargos": [
+        { "id": "chunk", "titulo": "Un chunk de backrooms", "detalle": "Crear src/world/chunk.js que genere un chunk de 16x16 m: grid de 8x8 celdas de 2 m, paredes tipo laberinto con un random con seed (mulberry32, misma seed = mismo chunk), altura 2.7 m, alfombra cafe, paredes amarillo palido, techo claro y fluorescentes (planos emisivos) cada 4 m. InstancedMesh para paredes y luces. En src/main.js reemplazar la pared de prueba por un chunk en el origen con el jugador en una celda libre. Nada de colisiones ni mas chunks. Al final npm run check y npm run shot." },
+        { "id": "colisiones", "titulo": "Colisiones", "detalle": "En src/main.js y src/world/chunk.js: el jugador no atraviesa paredes. Colision por celdas del grid con radio 0.3 m, deslizando sobre la pared. No cambiar la generacion. Al final npm run check y npm run playtest." },
+        { "id": "infinitos", "titulo": "Chunks infinitos", "detalle": "Generar y descargar chunks alrededor del jugador (radio 2 chunks); cada chunk usa seed = hash(seedGlobal, x, z) para que regresar muestre el mismo laberinto. Bordes entre chunks conectados. Exponer window.__game.chunks. Al final npm run check, npm run shot y npm run playtest." }
+      ]
+    },
+    {
+      "id": "dev-texturas",
+      "nombre": "Desarrollo · aplicar texturas",
+      "tipo": "codigo",
+      "despues_de": ["texturas", "dev-mundo"],
+      "criterio": { "codigo": 2, "agente": 2, "trabajo": 1 },
+      "encargos": [
+        { "id": "aplicar", "titulo": "Aplicar texturas", "detalle": "Usa la herramienta traer para copiar a public/texturas/ una imagen de cada encargo de la mesa de texturas (alfombra, pared, techo). En src/world/chunk.js usa esas imagenes como texturas repetidas (RepeatWrapping, una repeticion por metro) en piso, paredes y techo. Al final npm run check y npm run shot." }
+      ]
+    },
+    {
+      "id": "dev-ansiedad",
+      "nombre": "Desarrollo · ansiedad y objetos",
+      "tipo": "codigo",
+      "despues_de": ["dev-mundo"],
+      "criterio": { "codigo": 2, "agente": 2, "trabajo": 1 },
+      "encargos": [
+        { "id": "medidor", "titulo": "Medidor de ansiedad", "detalle": "Crear src/player/ansiedad.js: valor 0-100 que sube 1 por segundo en celdas sin fluorescente y baja 0.5 por segundo con luz. Si llega a 100 el jugador muere (pantalla negra con texto 'No pudiste mas' y R para reiniciar). Exponer en window.__game.player.ansiedad. Barra discreta en una esquina. Al final npm run check y npm run playtest." },
+        { "id": "efectos", "titulo": "Efectos de ansiedad", "detalle": "Con post-processing de three/examples (EffectComposer): blur y vineta que crecen con la ansiedad desde 50, y latido con WebAudio (oscilador grave) cuya velocidad sube con la ansiedad. Sin archivos de audio. Al final npm run check." },
+        { "id": "objetos", "titulo": "Agua de almendras y pastillas", "detalle": "Repartir por chunk (con la seed) botellas de agua de almendras (cilindro blanco, +30 vida) y frascos de pastillas (cilindro naranja chico, -40 ansiedad). Se recogen con E a menos de 1.5 m. Contadores en window.__game.player. Al final npm run check y npm run playtest." }
+      ]
+    },
+    {
+      "id": "dev-intro",
+      "nombre": "Desarrollo · pantalla de intro",
+      "tipo": "codigo",
+      "despues_de": ["guion", "arte-intro"],
+      "criterio": { "codigo": 2, "agente": 2, "instrucciones": 1 },
+      "encargos": [
+        { "id": "intro", "titulo": "Intro con imagenes y texto", "detalle": "Los archivos de otras mesas solo se alcanzan con la herramienta traer: copia guion/intro.md a public/intro/intro.md y una imagen de cada encargo de arte-intro a public/intro/. Crea src/ui/intro.js: antes del juego muestra las tarjetas del texto una por una sobre su imagen (fundido, 5 s cada una, clic para avanzar) y al terminar arranca el juego. Al final npm run check y npm run shot." }
+      ]
+    },
+    {
+      "id": "productor",
+      "nombre": "Produccion · siguientes pasos",
+      "tipo": "plan",
+      "despues_de": ["dev-mundo", "guion", "niveles"],
+      "criterio": { "razonamiento": 2, "instrucciones": 2, "contexto": 1 },
+      "encargos": [
+        { "id": "milestone3", "titulo": "Planear entidades y escondite", "detalle": "Reparte encargos para el milestone 3 del DESIGN: una entidad que persigue al jugador (usa los conceptos de arte-entidades como sprite o modelo simple) y el casillero como escondite. Encargos chicos en dev-mundo, dev-ansiedad, arte-entidades o niveles segun toque." }
+      ]
+    }
+  ]
+}
