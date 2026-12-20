@@ -111,6 +111,7 @@ async function candidatos(mesa) {
         if (!local) continue;
         if (mesa.modelos && !mesa.modelos.some((x) => r.modelo.toLowerCase().includes(x.toLowerCase()))) continue;
         const p = puntajeLLM(r, mesa.criterio);
+        if (p <= 0) continue;                 // no probado en lo que importa a esta mesa
         const prev = mejor.get(r.modelo);
         if (!prev || p > prev.puntaje) mejor.set(r.modelo, { taller: t.id, modelo: r.modelo, rel: local.rel, nombre: r.modelo.replace(/\.gguf$/, ''), puntaje: Math.round(p * 10) / 10, velocidad: r.tg128 && r.tg128 !== '?' ? `${r.tg128} t/s` : '?', gb: local.gb });
       }
@@ -359,8 +360,33 @@ async function trabajoImagen(t, P, m, e, cand, destino, log) {
 async function trabajoCodigo(taller, P, m, e, log) {
   if (!P.repo) return { ok: false, motivo: 'el proyecto no tiene repo de codigo' };
   const encargo = { id: `${m.id}/${e.id}`, oficio: m.nombre || m.id, proyecto: P.pid, titulo: e.titulo, detalle: e.detalle };
-  const r = await correrEncargo({ encargo, taller, repo: P.repo, raiz: P.raiz, assets: resumenAssets(P), maxPasos: e.max_pasos || m.max_pasos || 40, log, cancelado: () => false });
-  if (r.ok && existsSync(path.join(P.repo, '.git'))) {
+  const esGit = existsSync(path.join(P.repo, '.git'));
+  // partir siempre de un repo limpio: lo que haya quedado suelto se guarda aparte
+  if (esGit && (await sh('git', ['status', '--porcelain'], { cwd: P.repo })).stdout.trim()) {
+    await sh('git', ['stash', 'push', '-u', '-m', `gremio: restos antes de ${m.id}/${e.id}`], { cwd: P.repo }).catch(() => {});
+    log({ tipo: 'modelo', texto: 'habia cambios sueltos en el repo: guardados en git stash' });
+  }
+  let r = await correrEncargo({ encargo, taller, repo: P.repo, raiz: P.raiz, assets: resumenAssets(P), maxPasos: e.max_pasos || m.max_pasos || 40, log, cancelado: () => false });
+
+  // el modelo dice que termino: comprobarlo nosotros con npm run check (si el proyecto lo tiene)
+  if (r.ok) {
+    const pkg = await leerJSON(path.join(P.repo, 'package.json'), {});
+    if (pkg.scripts?.check) {
+      log({ tipo: 'modelo', texto: 'verificando con npm run check...' });
+      try { await sh('bash', ['-lc', 'npm run check'], { cwd: P.repo, timeout: 300000, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, CI: '1', NO_COLOR: '1' } }); log({ tipo: 'modelo', texto: 'npm run check paso' }); }
+      catch (err) {
+        const salida = ((err.stdout || '') + (err.stderr || '')).trim().split('\n').slice(-6).join(' | ').slice(0, 300);
+        r = { ok: false, motivo: `dijo que termino pero npm run check fallo: ${salida}` };
+        log({ tipo: 'error', texto: r.motivo });
+      }
+    }
+  }
+  // si fallo, sus cambios no deben colarse en el commit de otro encargo
+  if (!r.ok && esGit && (await sh('git', ['status', '--porcelain'], { cwd: P.repo })).stdout.trim()) {
+    await sh('git', ['stash', 'push', '-u', '-m', `gremio: fallo ${m.id}/${e.id} con ${taller.modelo}`], { cwd: P.repo }).catch(() => {});
+    log({ tipo: 'modelo', texto: 'cambios del intento fallido guardados en git stash (el repo queda limpio)' });
+  }
+  if (r.ok && esGit) {
     try {
       const excl = path.join(P.repo, '.git', 'info', 'exclude');
       const act = await fs.readFile(excl, 'utf8').catch(() => '');
