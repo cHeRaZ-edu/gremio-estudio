@@ -1,30 +1,53 @@
 # gremio-estudio
 
-Dashboard del gremio (guild model pool). Tú y yo orquestamos: la página muestra
-los talleres (modelos locales o de paga), deja crear encargos y asignar cada uno
-a un taller. Un runner propio hace el trabajo con herramientas limitadas,
-corta antes de reventar el contexto, firma el commit con el nombre del modelo
-y deja el sello.
+Fábrica de mesas de trabajo con IA local. Tú y yo hacemos el **plan** (qué mesas hay y qué
+encargos tiene cada una); el **despachador** reparte solo el cómputo entre tus máquinas.
 
-Sin dependencias: solo Node 20+.
+- **Mesa**: un área de trabajo con objetivo propio (arte de entidades, texturas, guion, niveles,
+  desarrollo de cuartos…), su carpeta, su tipo de trabajo y sus encargos en orden.
+- **Candidatos**: salen de **lab-modelos**. Cada mesa dice qué suites del lab le importan
+  (`"criterio": {"codigo": 2, "agente": 2}`) y el estudio ordena los modelos de cada máquina por ese puntaje.
+  Las mesas de imagen usan los resultados de generativos (Z-Image Turbo, etc.).
+- **Despachador** (automático): cada pocos segundos mira qué máquinas están libres (y que el lab no
+  esté probando), le da a cada una el siguiente encargo de la mesa que le toque, carga el modelo y lo corre.
+  - Agrupa por modelo para no recargar a cada rato.
+  - Cada máquina toma primero lo que solo ella puede hacer; si el mejor candidato está en una máquina
+    ocupada, otra libre puede usar uno casi igual de bueno (`"tolerancia"`, 15 puntos por defecto).
+  - Si un encargo falla o se pasa de contexto, prueba el siguiente candidato. Si se acaban,
+    **la mesa se suspende** con el motivo y las demás siguen. Tú la reanudas cuando la revises.
+  - Sin trabajo por 10 min, suelta la máquina y regresa su servicio normal.
+- **Tipos de mesa**: `texto` (Markdown), `imagen` (stable-diffusion.cpp con las recetas del lab),
+  `codigo` (runner con herramientas en el repo del juego, commit firmado por el modelo) y
+  `plan` (productor: reparte encargos nuevos entre las otras mesas).
+- `despues_de`: una mesa espera a que otras terminen (p. ej. la intro espera al guion y al arte).
+- Los resultados de cada mesa quedan en su carpeta dentro del espacio del proyecto, con un
+  `.sello.json` por archivo. Git solo se usa en el repo de código.
 
-## Arrancar en agente-server
+## Piezas
 
-    cd ~/gremio
-    git clone https://github.com/cHeRaZ-edu/gremio-estudio.git
-    cd gremio-estudio
-    GREMIO_DIR=~/gremio/guild-model-pool node estudio/server.js
+- `estudio/server.js` y `estudio/public/index.html`: el tablero y el despachador (Node, sin dependencias).
+- `estudio/runner.js`: el agente de código (herramientas limitadas al repo, `traer` para assets de otras mesas).
+- `servidores/gremio-llm`: en cada máquina, carga un modelo del lab en el puerto del servicio
+  **respetando el candado de lab-modelos** (nunca chocan) y lo suelta después.
+- `servidores/gremio-imagen.py`: en cada máquina, genera una imagen con sd.cpp usando el catálogo del lab.
+- `config/talleres.json`: máquinas (panel del lab, URL del modelo, cómo entrar por ssh).
+- `config/proyectos.json`: espacio de trabajo, repo de código y plan de cada proyecto.
+- `planes/backrooms.json`: el plan de Backrooms (mesas y encargos iniciales).
 
-Abre http://192.168.50.47:8095
+## Instalar
 
-- `GREMIO_DIR`: dónde viven `encargos/` y `sellos/` (el repo guild-model-pool).
-  Si no se pone, usa este mismo repo.
-- `config/talleres.json`: máquinas (llm o imágenes), GPU compartida, cómo cambiar de modelo.
-- `config/modelos.json`: catálogo de modelos por taller y oficios recomendados.
-- `config/proyectos.json`: rutas de los repos de cada juego.
-- `servidores/gremio-cargar`: script para que un llama-server cambie de modelo desde la página.
+En **cada máquina con lab-modelos** (Dell, giga):
 
-Oficios: productor (planea encargos como borradores), programador/modelador/qa (código),
-guionista/sonidista (textos) e ilustrador (imágenes con Forge). Galería para aprobar assets.
+    git clone https://github.com/cHeRaZ-edu/gremio-estudio.git ~/gremio-estudio
+    bash ~/gremio-estudio/servidores/instalar.sh
 
-Más detalle en `estudio/README.md`.
+En **agente-server**:
+
+    cd ~/gremio/gremio-estudio && git pull
+    mkdir -p /home/agente/gremio/proyectos/backrooms
+    sudo systemctl restart gremio-estudio
+
+agente-server debe entrar sin contraseña a `server-giga` y `server1050ti` (los alias de ssh que ya tienes),
+y el panel del lab debe estar corriendo en cada máquina (`:8090`).
+
+Abre http://192.168.50.47:8095 y dale **Encender fábrica**.

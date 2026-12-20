@@ -1,2 +1,3 @@
 estudio/logs/
 estudio/estado.json
+__pycache__/
