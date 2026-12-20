@@ -45,6 +45,14 @@ async function proyecto(pid) {
   }));
   return { pid, cfg, raiz, repo: cfg.repo ? path.resolve(cfg.repo) : null, plan, mesas, st, arch, guardar: () => escribirJSON(arch, st) };
 }
+// todos los cambios al estado de un proyecto pasan en fila: leer -> cambiar -> guardar, uno a la vez
+const filas = new Map();
+function mutar(pid, fn) {
+  const previa = filas.get(pid) || Promise.resolve();
+  const esta = previa.catch(() => {}).then(async () => { const P = await proyecto(pid); const r = await fn(P); await P.guardar(); return r; });
+  filas.set(pid, esta.catch(() => {}));
+  return esta;
+}
 const estMesa = (P, m) => (P.st.mesas[m.id] ||= { estado: 'activa' });
 const estEnc = (P, e) => (P.st.encargos[e.clave] ||= { estado: 'pendiente', intentos: [] });
 
@@ -148,14 +156,13 @@ async function despacharUnaVez() {
   // trabajo listo para correr: siguiente encargo pendiente de cada mesa activa
   const listos = [];
   for (const pid of Object.keys(await proyectosCfg())) {
-    let P; try { P = await proyecto(pid); } catch { continue; }
-    let cambios = false;
+    try { await mutar(pid, async (P) => {
     for (const m of P.mesas) {
       const sm = estMesa(P, m);
       if (sm.estado !== 'activa') continue;
       if ((m.despues_de || []).some((d) => P.st.mesas[d]?.estado !== 'terminada')) continue;
       const pend = m.encargos.find((e) => ['pendiente', 'corriendo'].includes(estEnc(P, e).estado));
-      if (!pend) { if (m.encargos.length) { sm.estado = 'terminada'; sm.motivo = null; cambios = true; emitir({ tipo: 'refrescar' }); } continue; }
+      if (!pend) { if (m.encargos.length) { sm.estado = 'terminada'; sm.motivo = null; emitir({ tipo: 'refrescar' }); } continue; }
       const se = estEnc(P, pend);
       if (se.estado === 'corriendo') continue;
       if (m.tipo === 'codigo' && P.repo && repos.has(P.repo)) continue;
@@ -166,13 +173,12 @@ async function despacharUnaVez() {
         const ultimo = se.intentos.at(-1)?.motivo || (cands.length ? 'fallaron todos los candidatos' : 'no hay candidatos en linea para esta mesa');
         se.estado = 'fallido';
         Object.assign(sm, { estado: 'suspendida', motivo: `${pend.id}: ${ultimo}`, desde: ahora() });
-        cambios = true;
         emitir({ tipo: 'mesa', proyecto: pid, mesa: m.id, texto: `mesa suspendida: ${sm.motivo}` });
         continue;
       }
       listos.push({ P, m, e: pend, c: sig, cands, probados, ultima: sm.ultimaVez || '' });
     }
-    if (cambios) await P.guardar();
+    }); } catch (err) { console.error(`despachar ${pid}:`, err.message); }
   }
 
   // opciones de cada trabajo: su mejor candidato o uno alterno casi igual de bueno en otra maquina libre
@@ -230,13 +236,14 @@ function resumenAssets(P) {
 }
 
 async function correr(t, pid, mesaId, encId, cand) {
-  let P = await proyecto(pid);
-  const m = P.mesas.find((x) => x.id === mesaId);
-  const e = m.encargos.find((x) => x.id === encId);
-  const se = estEnc(P, e);
-  se.estado = 'corriendo';
-  Object.assign(estMesa(P, m), { ultimaVez: ahora() });
-  await P.guardar();
+  const { m, e } = await mutar(pid, async (P) => {
+    const m = P.mesas.find((x) => x.id === mesaId);
+    const e = m.encargos.find((x) => x.id === encId);
+    estEnc(P, e).estado = 'corriendo';
+    Object.assign(estMesa(P, m), { ultimaVez: ahora() });
+    return { m, e };
+  });
+  const P = await proyecto(pid);      // solo lectura (rutas, plan) durante el trabajo
 
   const dirLog = path.join(P.raiz, '.gremio', 'logs');
   await fs.mkdir(dirLog, { recursive: true });
@@ -271,21 +278,22 @@ async function correr(t, pid, mesaId, encId, cand) {
     }
   } catch (err) {
     r = { ok: false, motivo: (err.stderr || err.message || String(err)).toString().trim().split('\n').slice(-2).join(' ').slice(0, 300) };
+    if (err.code === 3 || /lab esta ocupado/.test(r.motivo)) r.ocupado = true;   // la maquina estaba ocupada: no es culpa del modelo
     log({ tipo: 'error', texto: r.motivo });
   }
+  if (!r.ok && /lab esta ocupado/.test(r.motivo || '')) r.ocupado = true;
 
-  // releer por si algo cambio mientras corria
-  P = await proyecto(pid);
-  const se2 = estEnc(P, m.encargos.find((x) => x.id === encId) || e);
-  se2.intentos.push({ llave: llaveCand(cand), taller: t.id, modelo: cand.nombre, ok: r.ok, motivo: r.motivo || null, fecha: ahora(), seg: Math.round((Date.now() - inicio) / 1000) });
-  if (r.ok) {
-    se2.estado = 'hecho';
-    se2.resultado = { archivos: r.archivos || [], resumen: r.resumen || '', modelo: cand.nombre, taller: t.id, commit: r.commit || null };
-    Object.assign(estMesa(P, m), { ultimo: { encargo: encId, titulo: e.titulo, ...se2.resultado, fecha: ahora() } });
-  } else {
-    se2.estado = 'pendiente';      // el despachador prueba el siguiente candidato o suspende la mesa
-  }
-  await P.guardar();
+  await mutar(pid, async (P2) => {
+    const se2 = estEnc(P2, { clave: `${mesaId}/${encId}` });
+    if (!r.ocupado) se2.intentos.push({ llave: llaveCand(cand), taller: t.id, modelo: cand.nombre, ok: r.ok, motivo: r.motivo || null, fecha: ahora(), seg: Math.round((Date.now() - inicio) / 1000) });
+    if (r.ok) {
+      se2.estado = 'hecho';
+      se2.resultado = { archivos: r.archivos || [], resumen: r.resumen || '', modelo: cand.nombre, taller: t.id, commit: r.commit || null };
+      Object.assign(estMesa(P2, m), { ultimo: { encargo: encId, titulo: e.titulo, ...se2.resultado, fecha: ahora() } });
+    } else {
+      se2.estado = 'pendiente';      // el despachador prueba el siguiente candidato o suspende la mesa
+    }
+  });
   if (m.tipo === 'codigo' && P.repo) repos.delete(P.repo);
   ocupados.delete(t.id);
   const s = sesiones.get(t.id); if (s) s.ultimoUso = Date.now();
@@ -386,17 +394,19 @@ async function trabajoPlan(taller, P, m, e, log) {
   let lista;
   try { lista = extraerJSON(texto); } catch (err) { return { ok: false, motivo: err.message }; }
   const validas = new Set(P.mesas.map((x) => x.id));
-  let n = 0;
-  for (const it of lista.slice(0, 20)) {
-    if (!validas.has(it.mesa) || it.mesa === m.id || !it.titulo || !it.detalle) continue;
-    const id = `p${Date.now().toString(36)}${n}`;
-    ((P.st.extras ||= {})[it.mesa] ||= []).push({ id, titulo: it.titulo, detalle: it.detalle, de: `${m.id}/${e.id}` });
-    const sm = estMesa(P, P.mesas.find((x) => x.id === it.mesa));
-    if (sm.estado === 'terminada') sm.estado = 'activa';
-    n++;
-    log({ tipo: 'asset', clase: 'texto', texto: `+ ${it.mesa}: ${it.titulo}` });
-  }
-  await P.guardar();
+  const n = await mutar(P.pid, async (P2) => {
+    let n = 0;
+    for (const it of lista.slice(0, 20)) {
+      if (!validas.has(it.mesa) || it.mesa === m.id || !it.titulo || !it.detalle) continue;
+      const id = `p${Date.now().toString(36)}${n}`;
+      ((P2.st.extras ||= {})[it.mesa] ||= []).push({ id, titulo: it.titulo, detalle: it.detalle, de: `${m.id}/${e.id}` });
+      const sm = estMesa(P2, P2.mesas.find((x) => x.id === it.mesa));
+      if (sm.estado === 'terminada') sm.estado = 'activa';
+      n++;
+      log({ tipo: 'asset', clase: 'texto', texto: `+ ${it.mesa}: ${it.titulo}` });
+    }
+    return n;
+  });
   if (!n) return { ok: false, motivo: 'no propuso encargos validos' };
   return { ok: true, resumen: `${n} encargos repartidos` };
 }
@@ -481,34 +491,41 @@ http.createServer(async (req, res) => {
     if ((k = p.match(/^\/api\/mesas\/([\w-]+)\/([\w-]+)$/))) {
       if (M === 'GET') return json(res, 200, await detalleMesa(k[1], k[2]));
       if (M === 'POST') {
-        const b = await cuerpo(req); const P = await proyecto(k[1]);
-        const m = P.mesas.find((x) => x.id === k[2]); if (!m) return json(res, 404, { error: 'mesa no encontrada' });
-        const sm = estMesa(P, m);
-        if (b.estado === 'activa') {            // reanudar: los fallidos vuelven a intentarse desde el primer candidato
-          for (const e of m.encargos) { const se = P.st.encargos[e.clave]; if (se?.estado === 'fallido') { se.estado = 'pendiente'; se.intentos = []; } }
-          Object.assign(sm, { estado: 'activa', motivo: null });
-        } else if (b.estado === 'pausada') Object.assign(sm, { estado: 'pausada' });
-        await P.guardar(); emitir({ tipo: 'refrescar' });
+        const b = await cuerpo(req);
+        const sm = await mutar(k[1], async (P) => {
+          const m = P.mesas.find((x) => x.id === k[2]); if (!m) throw new Error('mesa no encontrada');
+          const sm = estMesa(P, m);
+          if (b.estado === 'activa') {            // reanudar: los fallidos vuelven a intentarse desde el primer candidato
+            for (const e of m.encargos) { const se = P.st.encargos[e.clave]; if (se?.estado === 'fallido') { se.estado = 'pendiente'; se.intentos = []; } }
+            Object.assign(sm, { estado: 'activa', motivo: null });
+          } else if (b.estado === 'pausada') Object.assign(sm, { estado: 'pausada' });
+          return sm;
+        });
+        emitir({ tipo: 'refrescar' });
         if (b.estado === 'activa') despachar().catch(() => {});
         return json(res, 200, sm);
       }
     }
     if ((k = p.match(/^\/api\/mesas\/([\w-]+)\/([\w-]+)\/encargos$/)) && M === 'POST') {
-      const b = await cuerpo(req); const P = await proyecto(k[1]);
-      const m = P.mesas.find((x) => x.id === k[2]); if (!m) return json(res, 404, { error: 'mesa no encontrada' });
+      const b = await cuerpo(req);
       if (!b.titulo || !b.detalle) return json(res, 400, { error: 'falta titulo o detalle' });
       const e = { id: `u${Date.now().toString(36)}`, titulo: b.titulo, detalle: b.detalle, ...(b.cantidad ? { cantidad: Number(b.cantidad) } : {}) };
-      ((P.st.extras ||= {})[m.id] ||= []).push(e);
-      const sm = estMesa(P, m); if (sm.estado === 'terminada') sm.estado = 'activa';
-      await P.guardar(); emitir({ tipo: 'refrescar' }); despachar().catch(() => {});
+      await mutar(k[1], async (P) => {
+        const m = P.mesas.find((x) => x.id === k[2]); if (!m) throw new Error('mesa no encontrada');
+        ((P.st.extras ||= {})[m.id] ||= []).push(e);
+        const sm = estMesa(P, m); if (sm.estado === 'terminada') sm.estado = 'activa';
+      });
+      emitir({ tipo: 'refrescar' }); despachar().catch(() => {});
       return json(res, 200, e);
     }
     if ((k = p.match(/^\/api\/encargos\/([\w-]+)\/([\w-]+)\/([\w-]+)\/rehacer$/)) && M === 'POST') {
-      const P = await proyecto(k[1]); const se = P.st.encargos[`${k[2]}/${k[3]}`];
-      if (se && se.estado !== 'corriendo') { se.estado = 'pendiente'; se.intentos = []; }
-      const m = P.mesas.find((x) => x.id === k[2]); const sm = m && estMesa(P, m);
-      if (sm && sm.estado === 'terminada') sm.estado = 'activa';
-      await P.guardar(); emitir({ tipo: 'refrescar' }); despachar().catch(() => {});
+      await mutar(k[1], async (P) => {
+        const se = P.st.encargos[`${k[2]}/${k[3]}`];
+        if (se && se.estado !== 'corriendo') { se.estado = 'pendiente'; se.intentos = []; }
+        const m = P.mesas.find((x) => x.id === k[2]); const sm = m && estMesa(P, m);
+        if (sm && sm.estado === 'terminada') sm.estado = 'activa';
+      });
+      emitir({ tipo: 'refrescar' }); despachar().catch(() => {});
       return json(res, 200, { ok: true });
     }
     if ((k = p.match(/^\/api\/log\/([\w-]+)\/([\w-]+)\/([\w-]+)$/)) && M === 'GET') {
@@ -529,4 +546,15 @@ http.createServer(async (req, res) => {
   } catch (err) { json(res, 400, { error: err.message }); }
 }).listen(PUERTO, '0.0.0.0', () => console.log(`gremio · estudio de mesas en http://0.0.0.0:${PUERTO}`));
 
-setInterval(() => despachar().catch((err) => console.error('despachar:', err.message)), TICK_S * 1000);
+async function recuperar() {
+  for (const pid of Object.keys(await proyectosCfg())) {
+    try {
+      await mutar(pid, async (P) => {
+        for (const [clave, se] of Object.entries(P.st.encargos)) if (se.estado === 'corriendo') { se.estado = 'pendiente'; console.log(`recuperado ${pid}/${clave}`); }
+      });
+    } catch (err) { console.error(`recuperar ${pid}:`, err.message); }
+  }
+  // un reinicio deja modelos cargados y el candado del lab tomado: soltarlos (si la fabrica sigue, los vuelve a tomar)
+  for (const t of await talleresCfg()) soltar(t).catch(() => {});
+}
+recuperar().finally(() => setInterval(() => despachar().catch((err) => console.error('despachar:', err.message)), TICK_S * 1000));
