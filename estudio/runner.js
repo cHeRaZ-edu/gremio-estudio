@@ -197,3 +197,105 @@ export async function correrEncargo({ encargo, taller, repo, maxPasos = 40, log,
 }
 
 export { ejecutar };
+
+// ---------- encargos que no son codigo ----------
+
+function cabeceras(taller) {
+  const h = { 'Content-Type': 'application/json' };
+  if (taller.apiKeyEnv && process.env[taller.apiKeyEnv]) h.Authorization = `Bearer ${process.env[taller.apiKeyEnv]}`;
+  return h;
+}
+
+async function chat(taller, mensajes, temperatura = 0.7) {
+  const resp = await postJSON(`${taller.url}/chat/completions`, cabeceras(taller),
+    { model: taller.modelo, messages: mensajes, temperature: temperatura }, (taller.timeoutMin || 30) * 60000);
+  const msg = resp.choices?.[0]?.message || {};
+  // algunos modelos dejan el razonamiento aparte o entre <think>
+  const texto = (msg.content || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+  return { texto, tokens: resp.usage?.prompt_tokens || 0 };
+}
+
+async function contextoProyecto(repo) {
+  return {
+    design: await leerSiExiste(path.join(repo, 'DESIGN.md')),
+    agents: await leerSiExiste(path.join(repo, 'AGENTS.md')),
+  };
+}
+
+// Guionista / sonidista: escribe un texto y lo guarda como asset
+export async function correrTexto({ encargo, taller, repo, log }) {
+  const { design } = await contextoProyecto(repo);
+  log({ tipo: 'paso', paso: 1, maxPasos: 1 });
+  const { texto, tokens } = await chat(taller, [
+    { role: 'system', content: `Eres el ${encargo.oficio} del gremio para el proyecto "${encargo.proyecto}". Escribe en espanol. Responde SOLO con el contenido pedido en Markdown, sin explicaciones antes ni despues.\n\n## DESIGN.md\n${design}` },
+    { role: 'user', content: `Encargo ${encargo.id}: ${encargo.titulo}\n\n${encargo.detalle}` },
+  ]);
+  log({ tipo: 'contexto', tokens, presupuesto: Math.floor((taller.ctx || 32768) * 0.8), ctx: taller.ctx });
+  if (!texto) return { ok: false, motivo: 'el modelo no devolvio texto', pasos: 1, tokens };
+  const ruta = `assets/texto/${encargo.id}.md`;
+  await fs.mkdir(path.join(repo, 'assets/texto'), { recursive: true });
+  await fs.writeFile(path.join(repo, ruta), texto + '\n');
+  log({ tipo: 'asset', ruta, clase: 'texto', texto: texto.slice(0, 1500) });
+  return { ok: true, resumen: `texto en ${ruta}`, pasos: 1, tokens, assets: [ruta] };
+}
+
+function extraerJSON(texto) {
+  const limpio = texto.replace(/```(?:json)?/g, '');
+  const i = limpio.indexOf('['), f = limpio.lastIndexOf(']');
+  if (i < 0 || f < i) throw new Error('no encontre una lista JSON en la respuesta');
+  return JSON.parse(limpio.slice(i, f + 1));
+}
+
+// Productor: propone encargos (quedan como borradores para que Edu los apruebe)
+export async function correrPlan({ encargo, taller, repo, log, existentes }) {
+  const { design } = await contextoProyecto(repo);
+  const lista = existentes.map((e) => `- ${e.id} [${e.estado}] (${e.oficio}) ${e.titulo}`).join('\n') || '(ninguno)';
+  log({ tipo: 'paso', paso: 1, maxPasos: 1 });
+  const { texto, tokens } = await chat(taller, [
+    { role: 'system', content: [
+      `Eres el productor del gremio para el proyecto "${encargo.proyecto}". Partes el trabajo en encargos chicos que un modelo local pueda terminar en menos de 30 pasos.`,
+      'Oficios validos: programador, modelador, qa, guionista, ilustrador, sonidista.',
+      'Cada encargo dice exactamente que hacer, que archivos tocar y que NO hacer, y como se verifica.',
+      'Los assets (imagenes, textos) son encargos propios de ilustrador o guionista; el programador los usa despues en otro encargo.',
+      'Responde SOLO con una lista JSON: [{"oficio":"...","titulo":"...","detalle":"...","depende_de":[indices de esta misma lista]}]',
+      '', '## DESIGN.md', design, '', '## Encargos que ya existen', lista,
+    ].join('\n') },
+    { role: 'user', content: `Planea: ${encargo.titulo}\n\n${encargo.detalle}` },
+  ], 0.4);
+  log({ tipo: 'contexto', tokens, presupuesto: Math.floor((taller.ctx || 32768) * 0.8), ctx: taller.ctx });
+  let propuestas;
+  try { propuestas = extraerJSON(texto); } catch (e) {
+    log({ tipo: 'modelo', texto: texto.slice(0, 2000) });
+    return { ok: false, motivo: e.message, pasos: 1, tokens };
+  }
+  propuestas = propuestas.filter((p) => p && p.titulo && p.detalle).slice(0, 15);
+  if (!propuestas.length) return { ok: false, motivo: 'la lista vino vacia', pasos: 1, tokens };
+  return { ok: true, resumen: `${propuestas.length} encargos propuestos`, pasos: 1, tokens, propuestas };
+}
+
+// Ilustrador: genera imagenes con una API tipo Automatic1111/Forge (/sdapi/v1/txt2img)
+export async function correrImagen({ encargo, taller, repo, log, cancelado }) {
+  const cantidad = Math.min(Math.max(Number(encargo.params?.cantidad || 2), 1), 8);
+  const prompt = [taller.prefijo, encargo.params?.prompt || encargo.detalle].filter(Boolean).join(', ');
+  const base = {
+    prompt, negative_prompt: [taller.negativo, encargo.params?.negativo].filter(Boolean).join(', '),
+    width: taller.ancho || 896, height: taller.alto || 1152, steps: taller.pasos || 30,
+    cfg_scale: taller.cfg || 5.5, sampler_name: taller.sampler || 'DPM++ 2M SDE', scheduler: taller.scheduler || 'Karras',
+  };
+  await fs.mkdir(path.join(repo, 'assets/img'), { recursive: true });
+  const assets = [];
+  for (let n = 1; n <= cantidad; n++) {
+    if (cancelado()) break;
+    log({ tipo: 'paso', paso: n, maxPasos: cantidad });
+    const seed = Math.floor(Math.random() * 2 ** 31);
+    const r = await postJSON(`${taller.url}/sdapi/v1/txt2img`, { 'Content-Type': 'application/json' }, { ...base, seed }, (taller.timeoutMin || 30) * 60000);
+    const b64 = r.images?.[0];
+    if (!b64) { log({ tipo: 'error', texto: 'la API no devolvio imagen' }); continue; }
+    const ruta = `assets/img/${encargo.id}-i${encargo.intentos || 1}-${n}.png`; // cada intento con nombre propio
+    await fs.writeFile(path.join(repo, ruta), Buffer.from(b64.replace(/^data:image\/\w+;base64,/, ''), 'base64'));
+    assets.push({ ruta, prompt, seed });
+    log({ tipo: 'asset', ruta, clase: 'imagen', texto: `seed ${seed}` });
+  }
+  if (!assets.length) return { ok: false, motivo: 'no se genero ninguna imagen', pasos: cantidad, tokens: 0 };
+  return { ok: true, resumen: `${assets.length} imagenes en assets/img`, pasos: assets.length, tokens: 0, assets: assets.map((a) => a.ruta), detalleAssets: assets };
+}

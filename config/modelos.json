@@ -1,0 +1,19 @@
+[
+  {
+    "id": "qwen3.6-35b-a3b",
+    "taller": "giga-3060",
+    "gguf": "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
+    "ctx": 65536,
+    "oficios": ["programador", "modelador", "productor", "qa", "guionista"],
+    "nota": "98% en lab-modelos; el mejor para codigo y planear"
+  },
+  {
+    "id": "qwen3.5-4b",
+    "taller": "server-1050",
+    "gguf": "/home/server1050ti/models/Qwen3.5-4B-Q4_K_M.gguf",
+    "flags": "",
+    "ctx": 65536,
+    "oficios": ["guionista", "qa"],
+    "nota": "rapido; encargos muy acotados"
+  }
+]

@@ -1,47 +1,54 @@
 [
   {
     "id": "giga-3060",
+    "tipo": "llm",
+    "gpu": "giga",
     "url": "http://192.168.50.158:8080/v1",
-    "modelo": "qwen3.6-35b-a3b",
     "ctx": 65536,
-    "nota": "laptop G5, suele estar apagada",
+    "timeoutMin": 30,
+    "nota": "laptop G5; modelo en Docker (fijo por ahora)",
     "acciones": [
-      {
-        "nombre": "Pausar lab",
-        "cmd": "ssh server-giga sudo systemctl stop lab-ciclo.timer"
-      },
-      {
-        "nombre": "Reanudar lab",
-        "cmd": "ssh server-giga sudo systemctl start lab-ciclo.timer"
-      }
-    ],
-    "timeoutMin": 30
+      { "nombre": "Pausar lab", "cmd": "ssh server-giga sudo systemctl stop lab-ciclo.timer" },
+      { "nombre": "Reanudar lab", "cmd": "ssh server-giga sudo systemctl start lab-ciclo.timer" }
+    ]
+  },
+  {
+    "id": "giga-forge",
+    "tipo": "a1111",
+    "gpu": "giga",
+    "url": "http://192.168.50.158:7860",
+    "timeoutMin": 20,
+    "nota": "Forge (imagenes); comparte GPU con giga-3060",
+    "prefijo": "score_9, score_8_up, score_7_up, source_cartoon, painterly digital art",
+    "negativo": "anime, text, watermark, lowres",
+    "ancho": 896, "alto": 1152, "pasos": 30, "cfg": 5.5,
+    "sampler": "DPM++ 2M SDE", "scheduler": "Karras"
   },
   {
     "id": "server-1050",
+    "tipo": "llm",
+    "gpu": "dell",
     "url": "http://192.168.50.175:8080/v1",
-    "modelo": "qwen3.5-4b",
     "ctx": 65536,
+    "timeoutMin": 30,
     "nota": "Dell, GTX 1050 4GB",
+    "cargar": "ssh server1050ti sudo /usr/local/bin/gremio-cargar {gguf} {flags}",
+    "cargaMin": 6,
     "acciones": [
-      {
-        "nombre": "Pausar lab",
-        "cmd": "ssh server1050ti sudo systemctl stop lab-ciclo.timer"
-      },
-      {
-        "nombre": "Reanudar lab",
-        "cmd": "ssh server1050ti sudo systemctl start lab-ciclo.timer"
-      }
-    ],
-    "timeoutMin": 30
+      { "nombre": "Pausar lab", "cmd": "ssh server1050ti sudo systemctl stop lab-ciclo.timer" },
+      { "nombre": "Reanudar lab", "cmd": "ssh server1050ti sudo systemctl start lab-ciclo.timer" },
+      { "nombre": "Modelo original", "cmd": "ssh server1050ti sudo /usr/local/bin/gremio-cargar --original" }
+    ]
   },
   {
     "id": "deepseek",
+    "tipo": "llm",
+    "gpu": "nube",
     "url": "https://api.deepseek.com/v1",
     "modelo": "deepseek-chat",
     "ctx": 64000,
+    "timeoutMin": 10,
     "apiKeyEnv": "DEEPSEEK_API_KEY",
-    "nota": "de paga, solo si se escala",
-    "timeoutMin": 30
+    "nota": "de paga, solo si se escala"
   }
 ]

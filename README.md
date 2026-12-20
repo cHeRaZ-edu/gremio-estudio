@@ -19,6 +19,12 @@ Abre http://192.168.50.47:8095
 
 - `GREMIO_DIR`: dónde viven `encargos/` y `sellos/` (el repo guild-model-pool).
   Si no se pone, usa este mismo repo.
-- `config/talleres.json` y `config/proyectos.json`: talleres y rutas de repos.
+- `config/talleres.json`: máquinas (llm o imágenes), GPU compartida, cómo cambiar de modelo.
+- `config/modelos.json`: catálogo de modelos por taller y oficios recomendados.
+- `config/proyectos.json`: rutas de los repos de cada juego.
+- `servidores/gremio-cargar`: script para que un llama-server cambie de modelo desde la página.
+
+Oficios: productor (planea encargos como borradores), programador/modelador/qa (código),
+guionista/sonidista (textos) e ilustrador (imágenes con Forge). Galería para aprobar assets.
 
 Más detalle en `estudio/README.md`.
