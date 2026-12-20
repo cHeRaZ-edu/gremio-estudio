@@ -6,9 +6,16 @@
     "ctx": 65536,
     "nota": "laptop G5, suele estar apagada",
     "acciones": [
-      { "nombre": "Pausar lab", "cmd": "ssh server-giga sudo systemctl stop lab-ciclo.timer" },
-      { "nombre": "Reanudar lab", "cmd": "ssh server-giga sudo systemctl start lab-ciclo.timer" }
-    ]
+      {
+        "nombre": "Pausar lab",
+        "cmd": "ssh server-giga sudo systemctl stop lab-ciclo.timer"
+      },
+      {
+        "nombre": "Reanudar lab",
+        "cmd": "ssh server-giga sudo systemctl start lab-ciclo.timer"
+      }
+    ],
+    "timeoutMin": 30
   },
   {
     "id": "server-1050",
@@ -17,9 +24,16 @@
     "ctx": 65536,
     "nota": "Dell, GTX 1050 4GB",
     "acciones": [
-      { "nombre": "Pausar lab", "cmd": "ssh server1050ti sudo systemctl stop lab-ciclo.timer" },
-      { "nombre": "Reanudar lab", "cmd": "ssh server1050ti sudo systemctl start lab-ciclo.timer" }
-    ]
+      {
+        "nombre": "Pausar lab",
+        "cmd": "ssh server1050ti sudo systemctl stop lab-ciclo.timer"
+      },
+      {
+        "nombre": "Reanudar lab",
+        "cmd": "ssh server1050ti sudo systemctl start lab-ciclo.timer"
+      }
+    ],
+    "timeoutMin": 30
   },
   {
     "id": "deepseek",
@@ -27,6 +41,7 @@
     "modelo": "deepseek-chat",
     "ctx": 64000,
     "apiKeyEnv": "DEEPSEEK_API_KEY",
-    "nota": "de paga, solo si se escala"
+    "nota": "de paga, solo si se escala",
+    "timeoutMin": 30
   }
 ]

@@ -1,6 +1,8 @@
 // Runner propio del gremio: un loop de agente con herramientas limitadas,
 // presupuesto de contexto y salida recortada para no reventar modelos chicos.
 import { spawn } from 'node:child_process';
+import http from 'node:http';
+import https from 'node:https';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -39,13 +41,34 @@ export function validarComando(cmd) {
 
 function ejecutar(cmd, cwd, timeoutMs = 180000) {
   return new Promise((resolve) => {
-    const hijo = spawn('bash', ['-lc', cmd], { cwd, env: { ...process.env, CI: '1', FORCE_COLOR: '0' } });
+    const hijo = spawn('bash', ['-lc', cmd], { cwd, env: { ...process.env, CI: '1', FORCE_COLOR: '0', NO_COLOR: '1' } });
     let salida = '';
     const add = (d) => { salida += d.toString(); if (salida.length > 200000) salida = salida.slice(-200000); };
     hijo.stdout.on('data', add);
     hijo.stderr.on('data', add);
     const t = setTimeout(() => { hijo.kill('SIGKILL'); salida += `\n[timeout ${timeoutMs / 1000}s]`; }, timeoutMs);
-    hijo.on('close', (code) => { clearTimeout(t); resolve({ code, salida }); });
+    hijo.on('close', (code) => { clearTimeout(t); resolve({ code, salida: salida.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '') }); });
+  });
+}
+
+// POST JSON sin el limite de 5 minutos de fetch: los modelos locales pueden tardar mucho en un paso
+function postJSON(url, headers, cuerpo, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const lib = u.protocol === 'https:' ? https : http;
+    const datos = Buffer.from(JSON.stringify(cuerpo));
+    const req = lib.request(u, { method: 'POST', headers: { ...headers, 'Content-Length': datos.length } }, (res) => {
+      let txt = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { txt += c; });
+      res.on('end', () => {
+        if (res.statusCode < 200 || res.statusCode >= 300) return reject(new Error(`HTTP ${res.statusCode}: ${txt.slice(0, 400)}`));
+        try { resolve(JSON.parse(txt)); } catch { reject(new Error('respuesta no es JSON: ' + txt.slice(0, 200))); }
+      });
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`el modelo no respondio en ${Math.round(timeoutMs / 1000)} s`)));
+    req.on('error', reject);
+    req.end(datos);
   });
 }
 
@@ -126,12 +149,9 @@ export async function correrEncargo({ encargo, taller, repo, maxPasos = 40, log,
 
     let resp;
     try {
-      const r = await fetch(`${taller.url}/chat/completions`, {
-        method: 'POST', headers,
-        body: JSON.stringify({ model: taller.modelo, messages: mensajes, tools: HERRAMIENTAS, tool_choice: 'auto', temperature: 0.3 }),
-      });
-      if (!r.ok) throw new Error(`HTTP ${r.status}: ${(await r.text()).slice(0, 400)}`);
-      resp = await r.json();
+      const espera = (taller.timeoutMin || 30) * 60000;
+      resp = await postJSON(`${taller.url}/chat/completions`, headers,
+        { model: taller.modelo, messages: mensajes, tools: HERRAMIENTAS, tool_choice: 'auto', temperature: 0.3 }, espera);
     } catch (e) {
       log({ tipo: 'error', texto: `fallo al llamar al modelo: ${e.message}` });
       return { ok: false, motivo: e.message, pasos: paso, tokens };

@@ -129,6 +129,11 @@ async function correr(id, tallerId, maxPasos) {
     let commit = null;
     if (r.ok) {
       try {
+        // nunca commitear dependencias ni builds (exclusion local, no toca el repo)
+        const excl = path.join(repo, '.git', 'info', 'exclude');
+        const actual = await fs.readFile(excl, 'utf8').catch(() => '');
+        const faltan = ['node_modules/', 'dist/', 'tools/shots/'].filter((x) => !actual.split('\n').includes(x));
+        if (faltan.length) await fs.appendFile(excl, (actual.endsWith('\n') || !actual ? '' : '\n') + faltan.join('\n') + '\n');
         await sh('git', ['add', '-A'], { cwd: repo });
         const autor = ['-c', `user.name=${t.modelo}`, '-c', `user.email=${t.modelo}@gremio.local`];
         await sh('git', [...autor, 'commit', '-m', `[${e.oficio}] ${e.id}: ${e.titulo}`], { cwd: repo });

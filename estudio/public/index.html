@@ -21,7 +21,7 @@
   .tenue { color:var(--tenue); font-size:12px; }
   .chip { font-size:11px; padding:1px 7px; border-radius:10px; border:1px solid var(--borde); color:var(--tenue); }
   .e-pendiente{color:var(--tenue)} .e-aprobado{color:var(--acento);border-color:var(--acento)} .e-en_curso{color:var(--aviso);border-color:var(--aviso)}
-  .e-revision{color:#c39af7;border-color:#c39af7} .e-listo{color:var(--ok);border-color:var(--ok)} .e-fallido{color:var(--mal);border-color:var(--mal)}
+  .e-revision{color:#c39af7;border-color:#c39af7} .e-listo{color:var(--ok);border-color:var(--ok)} .e-fallido{color:var(--mal);border-color:var(--mal)} .e-archivado{opacity:.6}
   button, select, input, textarea { background:#252a32; color:var(--texto); border:1px solid var(--borde); border-radius:5px; padding:6px 9px; font:inherit; }
   button { cursor:pointer; } button:hover { border-color:var(--acento); } button.primario { background:#2d4a7a; border-color:#3d63a3; }
   button:disabled { opacity:.45; cursor:default; }
@@ -61,7 +61,7 @@
   </div>
 
   <section>
-    <h2>Encargos</h2>
+    <h2>Encargos <label class="tenue" style="text-transform:none;letter-spacing:0;float:right"><input type="checkbox" id="verArchivados"> ver archivados</label></h2>
     <div id="encargos" class="tenue">cargando…</div>
   </section>
 
@@ -78,6 +78,8 @@ const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]));
 let datos = { talleres: [], proyectos: [], encargos: [] };
 let seleccionado = null;
+let vistos = new Set(); // evita lineas repetidas entre la carga y el vivo
+const clave = (ev) => [ev.t, ev.tipo, ev.paso, ev.resumen, ev.texto, ev.tokens].join('|');
 
 async function api(ruta, opts = {}) {
   const r = await fetch(ruta, { headers: { 'Content-Type': 'application/json' }, ...opts });
@@ -111,7 +113,8 @@ function opcionesTalleres() {
 }
 
 function pintarEncargos() {
-  const lista = [...datos.encargos].reverse();
+  const verArch = $('#verArchivados').checked;
+  const lista = [...datos.encargos].reverse().filter((e) => verArch || e.estado !== 'archivado');
   $('#encargos').innerHTML = lista.map((e) => {
     const corriendo = e.estado === 'en_curso';
     return `
@@ -127,6 +130,8 @@ function pintarEncargos() {
           <button class="primario" data-correr="${esc(e.id)}">Asignar y correr</button>`}
         <button data-log="${esc(e.id)}">Bitácora</button>
         ${e.estado === 'revision' ? `<button data-estado="listo" data-id2="${esc(e.id)}">Aprobar</button><button data-estado="pendiente" data-id2="${esc(e.id)}">Rehacer</button>` : ''}
+        ${!corriendo && e.estado !== 'archivado' ? `<button data-estado="archivado" data-id2="${esc(e.id)}">Archivar</button>` : ''}
+        ${e.estado === 'archivado' ? `<button data-estado="pendiente" data-id2="${esc(e.id)}">Restaurar</button>` : ''}
       </div>
     </div>`;
   }).join('') || '<div class="tenue">Sin encargos todavía</div>';
@@ -160,7 +165,11 @@ async function verLog(id) {
   seleccionado = id; pintarEncargos();
   $('#logDe').textContent = '· ' + id;
   $('#log').innerHTML = ''; $('#ctxTexto').textContent = ''; $('#ctxBarra i').style.width = 0;
-  for (const ev of await api(`/api/encargos/${id}/log`)) { const d = lineaLog(ev); if (d) $('#log').append(d); }
+  vistos = new Set();
+  for (const ev of await api(`/api/encargos/${id}/log`)) {
+    if (vistos.has(clave(ev))) continue; vistos.add(clave(ev));
+    const d = lineaLog(ev); if (d) $('#log').append(d);
+  }
   $('#log').scrollTop = 1e9;
 }
 
@@ -190,6 +199,8 @@ document.addEventListener('click', async (ev) => {
   } catch (e) { alert(e.message); b.disabled = false; }
 });
 
+$('#verArchivados').addEventListener('change', pintarEncargos);
+
 $('#nuevo').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const f = Object.fromEntries(new FormData(ev.target));
@@ -202,6 +213,7 @@ fuente.onmessage = (m) => {
   const ev = JSON.parse(m.data);
   if (ev.tipo === 'refrescar') return refrescar();
   if (ev.tipo === 'accion' || ev.encargo === seleccionado) {
+    if (vistos.has(clave(ev))) return; vistos.add(clave(ev));
     const d = lineaLog(ev); if (d) { $('#log').append(d); $('#log').scrollTop = 1e9; }
   }
 };
