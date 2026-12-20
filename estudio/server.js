@@ -268,7 +268,7 @@ async function correr(t, pid, mesaId, encId, cand) {
       const s = sesiones.get(t.id);
       if (s?.modelo !== cand.rel) {
         log({ tipo: 'modelo', texto: `cargando ${cand.rel} en ${t.id}...` });
-        await remoto(t, `${t.lab_dir || '~/lab'}/gremio-llm usar ${q(cand.rel)}`);
+        await remoto(t, `${t.lab_dir || '~/lab'}/gremio-llm usar ${q(cand.rel)} ${Number(t.ctx) || 32768}`);
         log({ tipo: 'modelo', texto: `${cand.nombre} listo` });
       }
       sesiones.set(t.id, { modelo: cand.rel, ultimoUso: Date.now() });

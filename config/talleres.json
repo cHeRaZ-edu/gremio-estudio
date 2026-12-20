@@ -6,7 +6,7 @@
     "llm": "http://192.168.50.158:8080/v1",
     "remoto": "ssh server-giga",
     "lab_dir": "~/lab",
-    "ctx": 32768
+    "ctx": 65536
   },
   {
     "id": "dell",
