@@ -51,3 +51,8 @@ agente-server debe entrar sin contraseña a `server-giga` y `server1050ti` (los 
 y el panel del lab debe estar corriendo en cada máquina (`:8090`).
 
 Abre http://192.168.50.47:8095 y dale **Encender fábrica**.
+
+## Probar que el juego abra
+
+Una mesa de codigo con `"prueba": "juego"` no termina hasta que el juego abre en chromium, pasa la intro, no tiene errores de consola y se ve algo en pantalla. La captura queda en la carpeta de la mesa.
+A mano: `node estudio/probar-juego.mjs ~/gremio/backrooms /tmp/captura.png`

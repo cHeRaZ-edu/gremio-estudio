@@ -357,6 +357,17 @@ async function trabajoImagen(t, P, m, e, cand, destino, log) {
   return { ok: true, archivos, resumen: `${archivos.length} imagenes en ${m.carpeta}` };
 }
 
+// abre el juego en un navegador y resume el resultado para el modelo
+async function probarJuego(repo, captura) {
+  let d;
+  try {
+    const { stdout } = await sh(process.execPath, [path.join(AQUI, 'probar-juego.mjs'), repo, captura], { timeout: 270000, maxBuffer: 4 * 1024 * 1024 });
+    d = JSON.parse(stdout.trim().split('\n').pop());
+  } catch (err) { d = { ok: false, problemas: [`no se pudo probar: ${(err.stderr || err.message).slice(-400)}`], avisos: [], datos: {} }; }
+  const texto = [d.ok ? 'OK: el juego abre y se ve algo en pantalla.' : 'FALLA:', ...d.problemas.map((x) => `- ${x}`), `datos: ${JSON.stringify(d.datos)}`].join('\n');
+  return { ok: d.ok, problemas: d.problemas, texto };
+}
+
 async function trabajoCodigo(taller, P, m, e, log) {
   if (!P.repo) return { ok: false, motivo: 'el proyecto no tiene repo de codigo' };
   const encargo = { id: `${m.id}/${e.id}`, oficio: m.nombre || m.id, proyecto: P.pid, titulo: e.titulo, detalle: e.detalle };
@@ -366,7 +377,10 @@ async function trabajoCodigo(taller, P, m, e, log) {
     await sh('git', ['stash', 'push', '-u', '-m', `gremio: restos antes de ${m.id}/${e.id}`], { cwd: P.repo }).catch(() => {});
     log({ tipo: 'modelo', texto: 'habia cambios sueltos en el repo: guardados en git stash' });
   }
-  let r = await correrEncargo({ encargo, taller, repo: P.repo, raiz: P.raiz, assets: resumenAssets(P), maxPasos: e.max_pasos || m.max_pasos || 40, log, cancelado: () => false });
+  // mesas con "prueba": "juego": no basta compilar, el juego debe abrir y verse
+  const rutaCaptura = path.join(m.carpeta, `${e.id}-${Date.now().toString(36)}.png`);
+  const probar = m.prueba === 'juego' ? () => probarJuego(P.repo, path.join(P.raiz, rutaCaptura)) : null;
+  let r = await correrEncargo({ probar, encargo, taller, repo: P.repo, raiz: P.raiz, assets: resumenAssets(P), maxPasos: e.max_pasos || m.max_pasos || 40, log, cancelado: () => false });
 
   // el modelo dice que termino: comprobarlo nosotros con npm run check (si el proyecto lo tiene)
   if (r.ok) {
@@ -380,6 +394,10 @@ async function trabajoCodigo(taller, P, m, e, log) {
         log({ tipo: 'error', texto: r.motivo });
       }
     }
+  }
+  if (r.ok && probar) {
+    r.archivos = [rutaCaptura];
+    log({ tipo: 'asset', clase: 'imagen', ruta: rutaCaptura, texto: 'captura del juego despues de la intro' });
   }
   // si fallo, sus cambios no deben colarse en el commit de otro encargo
   if (!r.ok && esGit && (await sh('git', ['status', '--porcelain'], { cwd: P.repo })).stdout.trim()) {

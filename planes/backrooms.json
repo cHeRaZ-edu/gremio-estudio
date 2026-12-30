@@ -128,6 +128,18 @@
       "encargos": [
         { "id": "milestone3", "titulo": "Planear entidades y escondite", "detalle": "Reparte encargos para el milestone 3 del DESIGN: una entidad que persigue al jugador (usa los conceptos de arte-entidades como sprite o modelo simple) y el casillero como escondite. Encargos chicos en dev-mundo, dev-ansiedad, arte-entidades o niveles segun toque." }
       ]
+    },
+    {
+      "id": "dev-arranque",
+      "nombre": "Desarrollo · que arranque y se vean los pasillos",
+      "tipo": "codigo",
+      "prueba": "juego",
+      "objetivo": "Dejar el juego en lo minimo: intro y pasillos.",
+      "criterio": { "codigo": 2, "agente": 2, "trabajo": 1, "instrucciones": 1 },
+      "max_pasos": 60,
+      "encargos": [
+        { "id": "arranque", "titulo": "Intro y pasillos, nada mas", "detalle": "El juego se queda con la pantalla en blanco despues de la intro. Este encargo manda sobre DESIGN.md: por ahora el juego es SOLO la intro y despues caminar por los pasillos.\n\n1. Llama primero a probar_juego para ver el error real. No adivines.\n2. Lee index.html, src/main.js, src/app.js, src/ui/intro.js y src/world/chunk.js, solo los que necesites.\n3. En el arranque desconecta entidades, ansiedad, efectos de post-procesado, objetos y casillero: quita sus import y sus llamadas. NO borres sus archivos.\n4. Corrige lo que falle: al terminar la intro se quita su pantalla, se ve el canvas a pantalla completa, el jugador aparece en una celda libre mirando hacia un pasillo abierto (no pegado a una pared) y se camina con WASD y mouse.\n5. Conserva la intro con sus imagenes y su texto, las texturas, las colisiones y los chunks infinitos.\n\nProhibido: simular los pasillos con una imagen, ocultar errores con try/catch vacios o cambiar los scripts de package.json. Cambia lo minimo. Despues de cada arreglo usa probar_juego. Al final corre npm run check y termina." }
+      ]
     }
   ]
 }

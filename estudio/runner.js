@@ -81,6 +81,8 @@ const HERRAMIENTAS = [
   { type: 'function', function: { name: 'terminar', description: 'Marca el encargo como hecho. Llamalo solo cuando todo funcione.', parameters: { type: 'object', properties: { resumen: { type: 'string' } }, required: ['resumen'] } } },
 ];
 
+const H_PROBAR = { type: 'function', function: { name: 'probar_juego', description: 'Abre el juego en un navegador, pasa la intro y te dice los errores de JavaScript y si se ven los pasillos. Usala al principio para saber que falla y despues de cada arreglo.', parameters: { type: 'object', properties: {} } } };
+
 async function listar(repo, rel) {
   const base = dentroDelRepo(repo, rel);
   const out = [];
@@ -131,7 +133,7 @@ async function leerSiExiste(p) {
 }
 
 // opciones: { encargo, taller, repo, maxPasos, log(evento), cancelado() }
-export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', maxPasos = 40, log, cancelado }) {
+export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', maxPasos = 40, log, cancelado, probar = null }) {
   const agents = await leerSiExiste(path.join(repo, 'AGENTS.md'));
   const design = await leerSiExiste(path.join(repo, 'DESIGN.md'));
   const presupuesto = Math.floor((taller.ctx || 32768) * 0.8);
@@ -153,6 +155,7 @@ export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', 
   const headers = { 'Content-Type': 'application/json' };
   if (taller.apiKeyEnv && process.env[taller.apiKeyEnv]) headers.Authorization = `Bearer ${process.env[taller.apiKeyEnv]}`;
 
+  const herramientas = probar ? [...HERRAMIENTAS, H_PROBAR] : HERRAMIENTAS;
   let tokens = 0;
   for (let paso = 1; paso <= maxPasos; paso++) {
     if (cancelado()) return { ok: false, motivo: 'cancelado', pasos: paso - 1, tokens };
@@ -162,7 +165,7 @@ export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', 
     try {
       const espera = (taller.timeoutMin || 30) * 60000;
       resp = await postJSON(`${taller.url}/chat/completions`, headers,
-        { model: taller.modelo, messages: mensajes, tools: HERRAMIENTAS, tool_choice: 'auto', temperature: 0.3 }, espera);
+        { model: taller.modelo, messages: mensajes, tools: herramientas, tool_choice: 'auto', temperature: 0.3 }, espera);
     } catch (e) {
       log({ tipo: 'error', texto: `fallo al llamar al modelo: ${e.message}` });
       return { ok: false, motivo: e.message, pasos: paso, tokens };
@@ -187,6 +190,14 @@ export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', 
         mensajes.push({ role: 'tool', tool_call_id: ll.id, content: 'ERROR: argumentos no son JSON valido' });
         log({ tipo: 'herramienta', nombre, resumen: 'JSON invalido' });
         continue;
+      }
+      if (probar && (nombre === 'probar_juego' || nombre === 'terminar')) {
+        const pr = await probar();
+        log({ tipo: 'herramienta', nombre: 'probar_juego', resumen: pr.ok ? 'el juego abre y se ve' : 'el juego todavia falla', salida: pr.texto.slice(0, 600) });
+        if (nombre === 'probar_juego' || !pr.ok) {      // terminar no cuenta mientras el juego no abra
+          mensajes.push({ role: 'tool', tool_call_id: ll.id, content: (nombre === 'terminar' ? 'NO ACEPTADO, el juego todavia falla. Corrigelo y vuelve a intentar.\n' : '') + recortar(pr.texto) });
+          continue;
+        }
       }
       if (nombre === 'terminar') {
         log({ tipo: 'fin', texto: args.resumen || '' });
