@@ -32,12 +32,14 @@ function plan(nombre, tipo) {
     nombre, design: 'DESIGN.md',
     mesas: [
       { id: 'productor', nombre: 'Produccion · reparte el trabajo', tipo: 'plan', criterio: { razonamiento: 2, instrucciones: 2, contexto: 1 },
-        encargos: [{ id: 'version1', titulo: 'Planear la primera version jugable', detalle: [
-          `El repo ya abre con una escena de prueba ${tipo.toUpperCase()}. Reparte de 5 a 8 encargos en total para llegar a la primera version jugable de DESIGN.md, sin nada extra.`,
-          'De 4 a 6 en la mesa "desarrollo", en el orden en que se hacen: cada uno deja el juego funcionando y agrega UNA sola cosa que se nota al jugar. El primero es el control del jugador. Usa formas simples de colores, sin esperar imagenes.',
-          'Maximo 1 en "guion" y maximo 2 en "arte". En cada detalle di que hacer, que NO hacer y como se comprueba.'].join('\n') }] },
-      { id: 'desarrollo', nombre: 'Desarrollo · el juego', tipo: 'codigo', prueba: 'juego', despues_de: ['productor'], max_pasos: 60, criterio: codigo,
-        objetivo: 'Programa el juego. Ningun encargo termina hasta que el juego abre en el navegador sin errores.', encargos: [] },
+        encargos: [{ id: 'version1', titulo: 'Partir el juego en piezas', detalle: [
+          'Parte la primera version jugable de DESIGN.md en piezas que se prueban SOLAS, cada una en su propia escena de prueba. Nada extra.',
+          'De 3 a 6 en la mesa "piezas", en el orden en que dependen unas de otras: cada una espera a que Edu apruebe las anteriores. La primera es el movimiento del jugador; las colisiones van despues. Una pieza = UNA sola cosa. Usa formas simples de colores, sin esperar imagenes.',
+          'Maximo 1 en "guion" y maximo 2 en "arte". En cada detalle di que hace la pieza, que NO hace y como se da cuenta Edu, jugandola, de que esta bien.'].join('\n') }] },
+      { id: 'piezas', nombre: 'Piezas · se prueban por separado', tipo: 'codigo', modo: 'piezas', despues_de: ['productor'], max_pasos: 60, criterio: codigo,
+        objetivo: 'Cada pieza se hace y se prueba sola. Pruebala y apruebala, o regresala diciendo que esta mal.', encargos: [] },
+      { id: 'union', nombre: 'Union · el juego completo', tipo: 'codigo', prueba: 'juego', aprobar: true, cerrada: true, despues_de: ['piezas'], max_pasos: 60, criterio: codigo,
+        objetivo: 'Junta las piezas que ya aprobaste.', encargos: [{ id: 'unir', titulo: 'Unir las piezas aprobadas', detalle: 'Arma el juego de DESIGN.md en src/main.js importando los modulos de src/piezas/. No los reescribas ni los cambies: ya estan probados. Aqui solo va el pegamento: escena, orden de actualizacion y arranque.' }] },
       { id: 'guion', nombre: 'Guion · textos', tipo: 'texto', despues_de: ['productor'], criterio: { instrucciones: 2, traduccion: 1, contexto: 1 },
         objetivo: 'Escribe los textos del juego, cortos y en espanol.', encargos: [] },
       { id: 'arte', nombre: 'Arte · imagenes', tipo: 'imagen', pausada: true, despues_de: ['productor'], ancho: 768, alto: 768, cantidad: 2, negativo: 'text, watermark',
@@ -117,6 +119,7 @@ const AGENTES = (tipo) => `# Reglas del repo
 - Si hay titulo o menu, un clic en el centro de la pantalla debe arrancar el juego.
 - Movimiento por tiempo (delta), no por cuadro. No crear objetos pesados en cada cuadro.${tipo === '3d' ? '\n- Maximo 3 luces en total, sin sombras y con pixelRatio 1: debe correr en una grafica integrada.' : ''}
 - No instales paquetes ni cambies los scripts de package.json. No cambies DESIGN.md.
+- Cada parte se hace como pieza aislada: logica en \`src/piezas/<nombre>.js\` y su prueba en \`piezas/<nombre>/\`. El juego en \`src/main.js\` se arma al final.
 - Para comprobar: \`probar_juego\` y \`npm run check\`.
 `;
 

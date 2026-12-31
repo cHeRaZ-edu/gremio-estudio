@@ -26,7 +26,7 @@
   .mesa:hover { border-color:#3d4654; } .mesa.sel { border-color:var(--acento); }
   .mesa h3 { margin:0; font-size:15px; }
   .s-activa{color:var(--acento);border-color:var(--acento)} .s-trabajando{color:var(--aviso);border-color:var(--aviso)} .s-suspendida{color:var(--mal);border-color:var(--mal)}
-  .s-terminada{color:var(--ok);border-color:var(--ok)} .s-esperando{color:var(--tenue);border-style:dashed} .s-pausada{color:var(--tenue)}
+  .s-terminada{color:var(--ok);border-color:var(--ok)} .s-esperando{color:var(--tenue);border-style:dashed} .s-pausada{color:var(--tenue)} .s-por-aprobar,.e-por_aprobar{color:var(--lila);border-color:var(--lila)} .mesa.por-aprobar{box-shadow:0 0 0 1px var(--lila) inset}
   .t-codigo{color:#8fb8ff} .t-texto{color:#f0c674} .t-imagen{color:#f39bd0} .t-plan{color:#9fe0c4}
   .mesa.trabajando { box-shadow:0 0 0 1px var(--aviso) inset; } .mesa.suspendida { box-shadow:0 0 0 1px #7a3a3f inset; }
   .barra { height:5px; background:#252a32; border-radius:3px; overflow:hidden; } .barra i { display:block; height:100%; background:var(--ok); }
@@ -106,7 +106,7 @@ async function refrescar() {
     <h2 style="margin:14px 0 10px;font-size:15px">${esc(p.nombre)} ${p.error ? `<span class="motivo">${esc(p.error)}</span>` : `<button class="peq" data-jugar="${esc(p.id)}">🎮 Jugar</button> <button class="peq" data-pproy="${esc(p.id)}">${p.pausado ? '▶ Continuar proyecto' : '⏸ Pausar proyecto'}</button>${p.pausado ? ' <span class="chip">en pausa</span>' : ''}`}</h2>
     <div class="grid">${p.mesas.map((m) => tarjeta(p.id, m)).join('')}</div>`).join('');
   // no redibujar el panel si se esta escribiendo un encargo: se perderia el texto
-  const f = $('#nuevoEnc'); const escribiendo = f && [...f.querySelectorAll('input[type=text],textarea')].some((x) => x.value || x === document.activeElement);
+  const escribiendo = [...document.querySelectorAll('#nuevoEnc input[type=text], #detalle textarea')].some((x) => x.value || x === document.activeElement);
   if (abierta && !escribiendo) cargarDetalle(abierta.pid, abierta.mid, false);
 }
 
@@ -121,12 +121,13 @@ function tarjeta(pid, m) {
   return `
     <div class="mesa ${esc(m.estado)} ${abierta?.mid === m.id && abierta?.pid === pid ? 'sel' : ''}" data-mesa="${esc(pid)}|${esc(m.id)}">
       <div class="fila"><h3>${esc(m.nombre)}</h3></div>
-      <div class="fila"><span class="chip s-${esc(m.estado)}">${esc(m.estado)}</span><span class="chip t-${esc(m.tipo)}">${esc(m.tipo)}</span>
+      <div class="fila"><span class="chip s-${esc(m.estado)}">${esc(m.estado.replace('-', ' '))}</span><span class="chip t-${esc(m.tipo)}">${esc(m.tipo)}</span>
         <span class="tenue">${m.progreso.hechos}/${m.progreso.total}${m.progreso.fallidos ? ` · ${m.progreso.fallidos} fallido` : ''}</span></div>
       <div class="barra"><i style="width:${pct}%"></i></div>
       ${m.actual ? `<div class="tenue">▸ ${esc(m.actual.modelo)} · ${esc(m.actual.clave.split('/')[1])}</div>`
         : top ? `<div class="tenue">★ ${esc(top.nombre)} @ ${esc(top.taller)} · ${top.puntaje}</div>` : `<div class="tenue">sin candidatos en línea</div>`}
       ${m.motivo ? `<div class="motivo">${esc(m.motivo)}</div>` : ''}
+      ${(m.porAprobar || []).map((e) => `<div class="fila" style="font-size:12px"><button class="peq" data-jugar="${esc(pid)}" data-ruta="${esc(e.ruta)}">🎮 Probar</button> ${esc(e.titulo)}</div>`).join('')}
       ${ultimo}
     </div>`;
 }
@@ -160,17 +161,22 @@ async function cargarDetalle(pid, mid, conLog = true) {
       ${d.criterio ? `<div class="tenue">criterio: ${esc(Object.entries(d.criterio).map(([k, v]) => `${k}×${v}`).join(', '))}</div>` : ''}</div>
     <div class="sec"><b>Encargos</b>
       ${d.encargos.map((e) => `
-        <div class="enc"><div class="fila"><b>${esc(e.titulo)}</b><span class="chip e-${esc(e.estado)}">${esc(e.estado)}</span>
+        <div class="enc"><div class="fila"><b>${esc(e.titulo)}</b><span class="chip e-${esc(e.estado)}">${esc(e.estado.replace('_', ' '))}</span>
           ${e.de ? `<span class="tenue">· del productor</span>` : ''}
+          ${e.ruta && e.ruta !== '/' && e.probable ? `<button class="peq" data-jugar="${esc(pid)}" data-ruta="${esc(e.ruta)}">🎮 Probar</button>` : e.estado === 'por_aprobar' ? `<button class="peq" data-jugar="${esc(pid)}" data-ruta="/">🎮 Probar</button>` : ''}
           <button class="peq" style="margin-left:auto" data-log="${esc(e.id)}">Bitácora</button>
-          ${e.estado !== 'corriendo' && e.estado !== 'pendiente' ? `<button class="peq" data-rehacer="${esc(e.id)}">Rehacer</button>` : ''}</div>
+          ${!['corriendo', 'pendiente', 'por_aprobar'].includes(e.estado) ? `<button class="peq" data-rehacer="${esc(e.id)}">Rehacer</button>` : ''}</div>
           <div class="tenue">${esc(e.detalle).slice(0, 260)}</div>
+          ${e.estado === 'pendiente' && e.espera?.length ? `<div class="tenue">espera a que apruebes: ${esc(e.espera.map((x) => d.encargos.find((y) => y.id === x)?.titulo || x).join(', '))}</div>` : ''}
+          ${(e.notas || []).map((n) => `<div class="tenue">↩ ${esc(n)}</div>`).join('')}
+          ${e.estado === 'por_aprobar' ? `<div class="sec" style="margin-top:8px"><textarea class="nota" placeholder="Si algo está mal, dilo con tus palabras: qué hiciste y qué pasó" style="min-height:54px"></textarea>
+            <div class="fila" style="margin-top:6px"><button class="on" data-revisar="aprobar" data-enc="${esc(e.id)}">✔ Aprobar</button><button data-revisar="regresar" data-enc="${esc(e.id)}">↩ Regresar a corregir</button></div></div>` : ''}
           ${(e.intentos || []).map((i) => `<div class="intento ${i.ok ? '' : 'mal'}">${i.ok ? '✔' : '✖'} ${esc(i.modelo)} @ ${esc(i.taller)} · ${i.seg}s${i.motivo ? ' · ' + esc(i.motivo) : ''}</div>`).join('')}
         </div>`).join('')}
       <details><summary class="tenue" style="cursor:pointer">+ agregar encargo a esta mesa</summary>
         <form id="nuevoEnc"><input type="text" name="titulo" placeholder="Título" required style="margin:6px 0">
           <textarea name="detalle" placeholder="${d.tipo === 'imagen' ? 'Descripción visual (prompt, en inglés funciona mejor)' : 'Qué hacer y qué NO'}" required></textarea>
-          ${d.tipo === 'imagen' ? '<input type="number" name="cantidad" value="2" min="1" max="6" style="width:70px"> imágenes ' : ''}<button>Agregar</button></form></details>
+          ${d.tipo === 'imagen' ? '<input type="number" name="cantidad" value="2" min="1" max="6" style="width:70px"> imágenes ' : ''}${d.modo === 'piezas' ? '<select name="escena" style="margin:6px 0"><option value="3d">Se prueba en 3D</option><option value="2d">Se prueba en 2D</option><option value="pantalla">Es una pantalla (intro, menú)</option></select>' : ''}<button>Agregar</button></form></details>
     </div>
     ${imagenes.length ? `<div class="sec"><b>Resultados</b><div class="galeria">${imagenes.map((a) => `<img src="${archivo(pid, a)}" data-zoom loading="lazy" alt="">`).join('')}</div></div>` : ''}
     ${textos.length ? `<div class="sec"><b>Textos</b>${textos.map((a) => `<pre data-texto="${esc(pid)}|${esc(a)}" style="white-space:pre-wrap;background:#111317;padding:8px;border-radius:6px;max-height:220px;overflow:auto">…</pre>`).join('')}</div>` : ''}
@@ -222,8 +228,13 @@ document.addEventListener('click', async (ev) => {
     else if (b.id === 'cancelarNuevo') { $('#dlgNuevo').close(); }
     else if (b.dataset.jugar) {
       const w = window.open('', '_blank');      // abrir ya: despues de esperar, el navegador lo bloquea
-      try { const { puerto } = await api(`/api/proyectos/${b.dataset.jugar}/jugar`, { method: 'POST' }); const u = `http://${location.hostname}:${puerto}/`; if (w) w.location = u; else location.href = u; }
+      try { const { puerto } = await api(`/api/proyectos/${b.dataset.jugar}/jugar`, { method: 'POST' }); const u = `http://${location.hostname}:${puerto}${b.dataset.ruta || '/'}`; if (w) w.location = u; else location.href = u; }
       catch (e) { w?.close(); throw e; }
+    }
+    else if (b.dataset.revisar) {
+      const nota = b.closest('.enc').querySelector('.nota');
+      await api(`/api/encargos/${abierta.pid}/${abierta.mid}/${b.dataset.enc}/${b.dataset.revisar}`, { method: 'POST', body: JSON.stringify({ nota: nota.value }) });
+      nota.value = ''; await refrescar();
     }
     else if (b.dataset.pproy) { const p = V.proyectos.find((x) => x.id === b.dataset.pproy); await api(`/api/proyectos/${p.id}`, { method: 'POST', body: JSON.stringify({ pausado: !p.pausado }) }); await refrescar(); }
     else if (b.id === 'cerrar') { $('#detalle').classList.remove('abierto'); abierta = null; logActual = null; }

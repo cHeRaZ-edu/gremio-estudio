@@ -64,3 +64,7 @@ Todos los proyectos comparten las maquinas y se turnan por encargo. Si una maqui
 El boton **Jugar** abre el juego del proyecto en el puerto 5180 (uno a la vez).
 
 Con `"movimiento": "primera_persona"` en la mesa, la prueba tambien camina con WASD, gira y mide hacia donde se movio la camara (three.js).
+
+## Piezas
+
+Una mesa con `"modo": "piezas"` no toca el juego: cada encargo hace `src/piezas/<x>.js` (logica) y `piezas/<x>/` (su prueba sola, en 3D, 2D o pantalla). Al pasar la prueba automatica queda **por aprobar**: en el tablero se abre con **Probar** y se aprueba o se regresa con una nota, que le llega al modelo. Lo que depende de esa pieza (`despues_de`) espera. La mesa `union` arma el juego al final con las piezas aprobadas, sin poder cambiarlas.

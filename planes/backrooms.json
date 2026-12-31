@@ -140,8 +140,92 @@
       "max_pasos": 60,
       "encargos": [
         {"id": "pasillos", "titulo": "1. Que se vean los pasillos", "exige_intro": false, "detalle": "Este encargo manda sobre DESIGN.md: por ahora el juego es SOLO la intro y caminar por los pasillos. Aqui NO arregles la intro, eso va en el siguiente encargo.\n\n1. Llama a probar_juego para ver el error real.\n2. Lee src/main.js completo y src/world/chunk.js.\n3. En src/main.js desconecta entidades, ansiedad, efectos de post-procesado, objetos y casillero: quita sus import y sus llamadas. NO borres sus archivos.\n4. Corrige los errores que reporte probar_juego. El jugador debe aparecer en el centro de una celda libre mirando hacia un pasillo abierto, no pegado a una pared.\n5. Conserva texturas, colisiones y chunks infinitos.\n\nHaz un cambio chico a la vez con reemplazar y despues probar_juego. Prohibido: simular los pasillos con una imagen, ocultar errores con try/catch vacios o cambiar los scripts de package.json. Al final corre npm run check y termina."},
-        {"id": "intro", "titulo": "2. Que la intro salga antes de los pasillos", "exige_intro": true, "detalle": "Los pasillos ya se ven. Ahora, al abrir el juego, debe salir primero la intro (imagenes de public/intro con el texto de public/intro/intro.md, clic para avanzar) y al terminar se quita y quedan los pasillos.\n\n1. Llama a probar_juego: 'que_se_vio' dice que hubo en pantalla segundo a segundo.\n2. Lee src/ui/intro.js, public/intro/intro.md y donde src/main.js o src/app.js la arrancan. Revisa que el texto se separe bien en tarjetas y que los nombres de las imagenes existan en public/intro.\n3. Corrige solo la intro y su arranque. No toques la generacion de cuartos.\n\nDespues de cada cambio usa probar_juego. Prohibido: simular los pasillos con una imagen, ocultar errores con try/catch vacios o cambiar los scripts de package.json. Al final corre npm run check y termina."},
-        {"id": "wasd", "titulo": "5. WASD comprobado", "exige_intro": true, "detalle": "El jugador se sigue moviendo en un solo eje, aunque dos encargos anteriores dijeron que ya estaba arreglado.\n\nComo debe ser: usar un vector de direccion y la direccion de la camara. W va hacia enfrente de la camara, S hacia atras, A hacia el lado izquierdo de la camara y D hacia el lado derecho. Debe seguir siendo cierto despues de girar con el mouse.\n\nprobar_juego ahora camina con las cuatro teclas, gira y mide cuantos metros se movio la camara y hacia donde (lee 'movimiento'). Empieza por ahi, encuentra tu mismo la causa, corrigela y repite hasta que las cuatro teclas salgan bien. Que el codigo se vea correcto no cuenta: cuenta lo que se mide.\n\nNo cambies la generacion de cuartos, las luces ni la intro. Al final corre npm run check y termina; en el resumen explica cual era la causa."}
+        {"id": "intro", "titulo": "2. Que la intro salga antes de los pasillos", "exige_intro": true, "detalle": "Los pasillos ya se ven. Ahora, al abrir el juego, debe salir primero la intro (imagenes de public/intro con el texto de public/intro/intro.md, clic para avanzar) y al terminar se quita y quedan los pasillos.\n\n1. Llama a probar_juego: 'que_se_vio' dice que hubo en pantalla segundo a segundo.\n2. Lee src/ui/intro.js, public/intro/intro.md y donde src/main.js o src/app.js la arrancan. Revisa que el texto se separe bien en tarjetas y que los nombres de las imagenes existan en public/intro.\n3. Corrige solo la intro y su arranque. No toques la generacion de cuartos.\n\nDespues de cada cambio usa probar_juego. Prohibido: simular los pasillos con una imagen, ocultar errores con try/catch vacios o cambiar los scripts de package.json. Al final corre npm run check y termina."}
+      ]
+    },
+    {
+      "id": "piezas",
+      "nombre": "Piezas · se prueban por separado",
+      "tipo": "codigo",
+      "modo": "piezas",
+      "objetivo": "Cada pieza se hace y se prueba sola. Pruebala y apruebala, o regresala diciendo que esta mal.",
+      "criterio": {
+        "codigo": 2,
+        "agente": 2,
+        "trabajo": 1,
+        "instrucciones": 1
+      },
+      "max_pasos": 60,
+      "encargos": [
+        {
+          "id": "movimiento",
+          "titulo": "Movimiento",
+          "pieza": "movimiento",
+          "escena": "3d",
+          "movimiento": "primera_persona",
+          "despues_de": [],
+          "detalle": "Movimiento en primera persona en un piso plano y vacio, sin paredes ni colisiones. Usa un vector de direccion y la direccion de la camara: W hacia enfrente, S hacia atras, A al lado izquierdo de la camara, D al lado derecho. Tambien despues de girar con el mouse. En diagonal no va mas rapido. Clic para capturar el mouse. Pon cajas de colores alrededor para notar hacia donde se avanza y muestra posicion y direccion en vivo."
+        },
+        {
+          "id": "colisiones",
+          "titulo": "Colisiones",
+          "pieza": "colisiones",
+          "escena": "3d",
+          "movimiento": "primera_persona",
+          "despues_de": [
+            "movimiento"
+          ],
+          "detalle": "Usa la pieza movimiento ya aprobada y agrega solo colisiones. La prueba es un cuarto grande con: una pared larga hecha de varios tramos, una esquina interior, una esquina exterior, un pilar y un pasillo de 2 m. El jugador empieza en un espacio abierto. No atraviesa nada, resbala por la pared sin frenarse en seco y no se atora en la union de dos tramos. Muestra la velocidad real en vivo."
+        },
+        {
+          "id": "cuartos",
+          "titulo": "Cuartos infinitos",
+          "pieza": "cuartos",
+          "escena": "3d",
+          "despues_de": [],
+          "detalle": "Solo la generacion de los pasillos: chunks con seed (misma seed = mismo laberinto), alfombra, paredes amarillas, techo y fluorescentes, con las texturas que ya existen en public. Se carga y descarga alrededor de un punto que avanza. La prueba usa una camara que se mueve sola por el laberinto, vista desde arriba y sin techo con la tecla 1 y a la altura de los ojos con la tecla 2. Maximo 3 luces, sin sombras, pixelRatio 1. Exporta tambien la lista de paredes cercanas como rectangulos, para que despues la usen las colisiones. Muestra chunks cargados y cuadros por segundo."
+        },
+        {
+          "id": "intro",
+          "titulo": "Intro",
+          "pieza": "intro",
+          "escena": "pantalla",
+          "despues_de": [],
+          "detalle": "Solo la intro: las tarjetas de public/intro/intro.md, cada una con su imagen de public/intro, fundido, 5 s cada una y clic para avanzar. Al terminar no arranca ningun juego: muestra 'Fin de la intro' y un boton para verla otra vez. El modulo avisa que termino con un callback."
+        }
+      ]
+    },
+    {
+      "id": "union",
+      "nombre": "Union · el juego completo",
+      "tipo": "codigo",
+      "prueba": "juego",
+      "movimiento": "primera_persona",
+      "aprobar": true,
+      "cerrada": true,
+      "objetivo": "Junta las piezas que ya aprobaste.",
+      "despues_de": [
+        "piezas"
+      ],
+      "criterio": {
+        "codigo": 2,
+        "agente": 2,
+        "trabajo": 1,
+        "instrucciones": 1
+      },
+      "max_pasos": 60,
+      "encargos": [
+        {
+          "id": "caminar",
+          "titulo": "Unir movimiento, colisiones y cuartos",
+          "detalle": "Arma src/main.js importando src/piezas/movimiento.js, colisiones.js y cuartos.js. No los reescribas ni los cambies: ya estan probados. Aqui solo va el pegamento. Por ahora arranca directo en los pasillos, sin intro. El jugador empieza en una celda libre mirando a un pasillo."
+        },
+        {
+          "id": "con-intro",
+          "titulo": "Poner la intro al inicio",
+          "exige_intro": true,
+          "detalle": "Agrega src/piezas/intro.js antes del juego: al terminar la intro se quita y arrancan los pasillos. No cambies las piezas ni nada mas."
+        }
       ]
     }
   ]

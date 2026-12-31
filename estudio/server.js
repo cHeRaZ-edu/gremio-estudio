@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { correrEncargo, chat, extraerJSON } from './runner.js';
-import { listarProyectos, crearProyecto } from './proyectos.js';
+import { comandoVite } from './vite.js';
+import { listarProyectos, crearProyecto, hacerId } from './proyectos.js';
 
 const sh = promisify(execFile);
 const AQUI = path.dirname(fileURLToPath(import.meta.url));
@@ -56,6 +57,12 @@ function mutar(pid, fn) {
   filas.set(pid, esta.catch(() => {}));
   return esta;
 }
+// ---------------- piezas: cada encargo es una prueba aislada que Edu abre y aprueba antes de unir ----------------
+const piezaDe = (e) => e.pieza || hacerId(e.titulo) || e.id;
+const rutaPieza = (m, e) => (m.modo === 'piezas' ? `/piezas/${piezaDe(e)}/` : '/');
+const pideAprobar = (m) => m.modo === 'piezas' || !!m.aprobar;
+// de que encargos de la misma mesa depende: los que diga o, si la mesa se aprueba, todos los anteriores
+const depsEnc = (m, e) => e.despues_de || (pideAprobar(m) ? m.encargos.slice(0, m.encargos.indexOf(e)).map((x) => x.id) : []);
 const estMesa = (P, m) => (P.st.mesas[m.id] ||= { estado: 'activa' });
 const estEnc = (P, e) => (P.st.encargos[e.clave] ||= { estado: 'pendiente', intentos: [] });
 
@@ -170,7 +177,9 @@ async function despacharUnaVez() {
       if (sm.estado === 'terminada' && m.encargos.some((e) => estEnc(P, e).estado === 'pendiente')) sm.estado = 'activa';   // el plan trae encargos nuevos
       if (sm.estado !== 'activa') continue;
       if ((m.despues_de || []).some((d) => P.st.mesas[d]?.estado !== 'terminada')) continue;
-      const pend = m.encargos.find((e) => ['pendiente', 'corriendo'].includes(estEnc(P, e).estado));
+      const vivos = m.encargos.filter((e) => ['pendiente', 'corriendo'].includes(estEnc(P, e).estado));
+      const pend = vivos.find((e) => depsEnc(m, e).every((d) => P.st.encargos[`${m.id}/${d}`]?.estado === 'hecho'));
+      if (!pend && (vivos.length || m.encargos.some((e) => estEnc(P, e).estado === 'por_aprobar'))) continue;   // falta que Edu apruebe
       if (!pend) { if (m.encargos.length) { sm.estado = 'terminada'; sm.motivo = null; emitir({ tipo: 'refrescar' }); } continue; }
       const se = estEnc(P, pend);
       if (se.estado === 'corriendo') continue;
@@ -255,7 +264,7 @@ async function correr(t, pid, mesaId, encId, cand) {
     const e = m.encargos.find((x) => x.id === encId);
     estEnc(P, e).estado = 'corriendo';
     Object.assign(estMesa(P, m), { ultimaVez: ahora() });
-    return { m, e };
+    return { m, e: { ...e, notas: estEnc(P, e).notas || [] } };
   });
   const P = await proyecto(pid);      // solo lectura (rutas, plan) durante el trabajo
 
@@ -305,7 +314,7 @@ async function correr(t, pid, mesaId, encId, cand) {
     const se2 = estEnc(P2, { clave: `${mesaId}/${encId}` });
     if (!r.ocupado) se2.intentos.push({ llave: llaveCand(cand), taller: t.id, modelo: cand.nombre, ok: r.ok, motivo: r.motivo || null, fecha: ahora(), seg: Math.round((Date.now() - inicio) / 1000) });
     if (r.ok) {
-      se2.estado = 'hecho';
+      se2.estado = pideAprobar(m) ? 'por_aprobar' : 'hecho';
       se2.resultado = { archivos: r.archivos || [], resumen: r.resumen || '', modelo: cand.nombre, taller: t.id, commit: r.commit || null };
       Object.assign(estMesa(P2, m), { ultimo: { encargo: encId, titulo: e.titulo, ...se2.resultado, fecha: ahora() } });
     } else {
@@ -375,19 +384,46 @@ async function trabajoImagen(t, P, m, e, cand, destino, log) {
 }
 
 // abre el juego en un navegador y resume el resultado para el modelo
-async function probarJuego(repo, captura, exigeIntro, movimiento) {
+async function probarJuego(repo, captura, { exigeIntro, movimiento, ruta, escena }) {
   let d;
   try {
-    const { stdout } = await sh(process.execPath, [path.join(AQUI, 'probar-juego.mjs'), repo, captura], { timeout: 390000, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, GREMIO_EXIGE_INTRO: exigeIntro === undefined ? '' : exigeIntro ? '1' : '0', GREMIO_MOVIMIENTO: movimiento || '', GREMIO_REPOS: Object.values(await proyectosCfg()).map((c) => c.repo).filter(Boolean).join(path.delimiter) } });
+    const { stdout } = await sh(process.execPath, [path.join(AQUI, 'probar-juego.mjs'), repo, captura], { timeout: 390000, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, GREMIO_EXIGE_INTRO: exigeIntro === undefined ? '' : exigeIntro ? '1' : '0', GREMIO_MOVIMIENTO: movimiento || '', GREMIO_RUTA: ruta || '/', GREMIO_ESCENA: escena || '', GREMIO_REPOS: Object.values(await proyectosCfg()).map((c) => c.repo).filter(Boolean).join(path.delimiter) } });
     d = JSON.parse(stdout.trim().split('\n').pop());
   } catch (err) { d = { ok: false, problemas: [`no se pudo probar: ${(err.stderr || err.message).slice(-400)}`], avisos: [], datos: {} }; }
   const texto = [d.ok ? 'OK: el juego abre y se ve algo en pantalla.' : 'FALLA:', ...d.problemas.map((x) => `- ${x}`), ...d.avisos.map((x) => `aviso: ${x}`), `datos: ${JSON.stringify(d.datos)}`].join('\n');
   return { ok: d.ok, problemas: d.problemas, texto };
 }
 
+// una pieza solo toca lo suyo; al unir no se tocan las piezas ya aprobadas
+async function archivosAjenos(repo, m, pieza) {
+  const { stdout } = await sh('git', ['status', '--porcelain', '-uall', '-z', '--no-renames'], { cwd: repo });
+  const tocados = stdout.split('\0').filter(Boolean).map((l) => l.slice(3)).filter((r) => !/^(node_modules|dist|tools\/shots)\//.test(r));
+  if (m.modo === 'piezas') return tocados.filter((r) => !(r.startsWith(`piezas/${pieza}/`) || r === `src/piezas/${pieza}.js` || r.startsWith(`src/piezas/${pieza}/`) || r.startsWith('public/')));
+  return tocados.filter((r) => /^(src\/)?piezas\//.test(r));
+}
+
+const VER = { '3d': 'un entorno 3D minimo con piso cuadriculado y objetos de colores como referencia', '2d': 'un canvas 2D minimo con cuadricula de referencia', pantalla: 'solo esa pantalla, sin juego detras' };
+function reglasPieza(m, e, P) {
+  const id = piezaDe(e);
+  const listas = m.encargos.filter((x) => x.id !== e.id && P.st.encargos[x.clave]?.estado === 'hecho').map((x) => `src/piezas/${piezaDe(x)}.js`);
+  return [
+    '## Como se trabaja: PIEZA AISLADA',
+    `Esto NO se integra al juego todavia. Haces una pieza llamada "${id}" que Edu va a abrir y probar sola:`,
+    `- src/piezas/${id}.js: la logica reutilizable, exportada, sin crear pantallas ni arrancar nada al importarse. Recibe por parametro lo que necesite.`,
+    `- piezas/${id}/index.html y piezas/${id}/main.js: la prueba. Muestra ${VER[e.escena] || 'lo minimo para probarla (3D si es de 3D, 2D si es de 2D)'}, y NADA mas del juego: ni intro, ni menus, ni otras partes. En index.html usa rutas relativas (./main.js).`,
+    '- En una esquina pon un texto chico: que se prueba, que teclas usar y los valores en vivo que sirvan para saber si esta bien.',
+    `- Solo puedes tocar esos archivos y public/. No importes ni cambies src/main.js. Puedes leer el codigo que ya existe para reusar ideas.`,
+    listas.length ? `- Piezas ya aprobadas que puedes importar pero NO cambiar: ${listas.join(', ')}` : '',
+    '- probar_juego abre solo tu pieza.',
+  ].filter(Boolean).join('\n');
+}
+
 async function trabajoCodigo(taller, P, m, e, log) {
   if (!P.repo) return { ok: false, motivo: 'el proyecto no tiene repo de codigo' };
-  const encargo = { id: `${m.id}/${e.id}`, oficio: m.nombre || m.id, proyecto: P.pid, titulo: e.titulo, detalle: e.detalle };
+  const pieza = piezaDe(e);
+  const detalle = [e.detalle, m.modo === 'piezas' ? reglasPieza(m, e, P) : '',
+    e.notas?.length ? `## Edu ya lo probo y lo regreso\nLo que hiciste antes sigue en el repo. Corrige esto, lo ultimo es lo mas reciente:\n${e.notas.map((n) => `- ${n}`).join('\n')}` : ''].filter(Boolean).join('\n\n');
+  const encargo = { id: `${m.id}/${e.id}`, oficio: m.nombre || m.id, proyecto: P.pid, titulo: e.titulo, detalle };
   const esGit = existsSync(path.join(P.repo, '.git'));
   // partir siempre de un repo limpio: lo que haya quedado suelto se guarda aparte
   if (esGit && (await sh('git', ['status', '--porcelain'], { cwd: P.repo })).stdout.trim()) {
@@ -396,7 +432,15 @@ async function trabajoCodigo(taller, P, m, e, log) {
   }
   // mesas con "prueba": "juego": no basta compilar, el juego debe abrir y verse
   const rutaCaptura = path.join(m.carpeta, `${e.id}-${Date.now().toString(36)}.png`);
-  const probar = m.prueba === 'juego' ? () => probarJuego(P.repo, path.join(P.raiz, rutaCaptura), e.exige_intro, m.movimiento) : null;
+  const probar = m.prueba !== 'juego' && m.modo !== 'piezas' ? null : async () => {
+    const malo = (t) => ({ ok: false, problemas: [t], texto: `FALLA:\n- ${t}` });
+    if (m.modo === 'piezas' && !existsSync(path.join(P.repo, 'piezas', pieza, 'index.html'))) return malo(`todavia no existe piezas/${pieza}/index.html`);
+    if (esGit && pideAprobar(m)) {
+      const ajenos = await archivosAjenos(P.repo, m, pieza);
+      if (ajenos.length) return malo(`cambiaste archivos que no te tocan: ${ajenos.slice(0, 8).join(', ')}. Dejalos como estaban (git show HEAD:ruta te da el original)`);
+    }
+    return probarJuego(P.repo, path.join(P.raiz, rutaCaptura), { exigeIntro: e.exige_intro, movimiento: e.movimiento ?? m.movimiento, ruta: rutaPieza(m, e), escena: e.escena });
+  };
   let r = await correrEncargo({ probar, encargo, taller, repo: P.repo, raiz: P.raiz, assets: resumenAssets(P), maxPasos: e.max_pasos || m.max_pasos || 40, log, cancelado: () => false });
 
   // el modelo dice que termino: comprobarlo nosotros con npm run check (si el proyecto lo tiene)
@@ -440,13 +484,13 @@ async function trabajoCodigo(taller, P, m, e, log) {
 // productor: agrega encargos a las otras mesas (automatico, sin aprobacion)
 async function trabajoPlan(taller, P, m, e, log) {
   const design = await leerDesign(P);
-  const mesas = P.mesas.filter((x) => x.id !== m.id).map((x) => `- ${x.id} (${x.tipo}): ${x.objetivo || x.nombre || ''} · ya tiene: ${x.encargos.map((y) => y.titulo).join('; ') || 'nada'}`).join('\n');
+  const mesas = P.mesas.filter((x) => x.id !== m.id && !x.cerrada).map((x) => `- ${x.id} (${x.tipo}): ${x.objetivo || x.nombre || ''} · ya tiene: ${x.encargos.map((y) => y.titulo).join('; ') || 'nada'}`).join('\n');
   const { texto, tokens } = await chat(taller, [
     { role: 'system', content: [
       `Eres el productor del gremio para "${P.pid}". Repartes trabajo nuevo entre las mesas existentes.`,
       'Cada encargo debe ser chico (un modelo local lo termina en menos de 30 pasos), concreto y verificable.',
       'Para mesas de imagen, el detalle es la descripcion visual (se usa como prompt, en ingles).',
-      'Responde SOLO una lista JSON: [{"mesa":"id","titulo":"...","detalle":"..."}]',
+      'Responde SOLO una lista JSON: [{"mesa":"id","titulo":"...","detalle":"...","escena":"3d|2d|pantalla (solo en mesas de piezas)"}]',
       '', '## Mesas', mesas, '', '## DESIGN.md', design,
     ].join('\n') },
     { role: 'user', content: `${e.titulo}\n\n${e.detalle}` },
@@ -454,13 +498,13 @@ async function trabajoPlan(taller, P, m, e, log) {
   log({ tipo: 'contexto', tokens, ctx: taller.ctx });
   let lista;
   try { lista = extraerJSON(texto); } catch (err) { return { ok: false, motivo: err.message }; }
-  const validas = new Set(P.mesas.map((x) => x.id));
+  const validas = new Set(P.mesas.filter((x) => !x.cerrada).map((x) => x.id));
   const n = await mutar(P.pid, async (P2) => {
     let n = 0;
     for (const it of lista.slice(0, 20)) {
       if (!validas.has(it.mesa) || it.mesa === m.id || !it.titulo || !it.detalle) continue;
       const id = `p${Date.now().toString(36)}${n}`;
-      ((P2.st.extras ||= {})[it.mesa] ||= []).push({ id, titulo: it.titulo, detalle: it.detalle, de: `${m.id}/${e.id}` });
+      ((P2.st.extras ||= {})[it.mesa] ||= []).push({ id, titulo: it.titulo, detalle: it.detalle, ...(VER[it.escena] ? { escena: it.escena } : {}), de: `${m.id}/${e.id}` });
       const sm = estMesa(P2, P2.mesas.find((x) => x.id === it.mesa));
       if (sm.estado === 'terminada') sm.estado = 'activa';
       n++;
@@ -479,9 +523,9 @@ async function jugar(pid) {
   const P = await proyecto(pid);
   if (juego?.pid === pid && juego.hijo.exitCode === null && juego.hijo.signalCode === null) return PUERTO_JUEGO;
   if (juego && juego.hijo.exitCode === null && juego.hijo.signalCode === null) await new Promise((r) => { juego.hijo.once('exit', r); juego.hijo.kill('SIGKILL'); });
-  const vite = P.repo && path.join(P.repo, 'node_modules/vite/bin/vite.js');
-  if (!vite || !existsSync(vite)) throw new Error('este proyecto no tiene un juego web instalado');
-  const hijo = spawn(process.execPath, [vite, '--host', '0.0.0.0', '--port', String(PUERTO_JUEGO), '--strictPort'], { cwd: P.repo, stdio: 'ignore' });
+  const vite = P.repo && comandoVite(P.repo, '0.0.0.0', PUERTO_JUEGO);
+  if (!vite) throw new Error('este proyecto no tiene un juego web instalado');
+  const hijo = spawn(process.execPath, vite, { cwd: P.repo, stdio: 'ignore' });
   hijo.on('error', () => {});
   juego = { pid, hijo };
   for (let i = 0; i < 40 && hijo.exitCode === null; i++) {
@@ -513,8 +557,10 @@ async function vista() {
       const ests = m.encargos.map((e) => P.st.encargos[e.clave]?.estado || 'pendiente');
       const enCurso = [...ocupados.values()].find((o) => o.proyecto === pid && o.clave.startsWith(`${m.id}/`));
       const bloqueada = (m.despues_de || []).filter((d) => P.st.mesas[d]?.estado !== 'terminada');
+      const porAprobar = m.encargos.filter((e) => P.st.encargos[e.clave]?.estado === 'por_aprobar');
       mesas.push({ id: m.id, nombre: m.nombre || m.id, tipo: m.tipo, objetivo: m.objetivo || '', carpeta: m.carpeta,
-        estado: enCurso ? 'trabajando' : (sm.estado === 'activa' && (bloqueada.length || sm.espera) ? 'esperando' : sm.estado),
+        estado: enCurso ? 'trabajando' : porAprobar.length && sm.estado === 'activa' ? 'por-aprobar' : (sm.estado === 'activa' && (bloqueada.length || sm.espera) ? 'esperando' : sm.estado),
+        porAprobar: porAprobar.map((e) => ({ id: e.id, titulo: e.titulo, ruta: rutaPieza(m, e) })),
         motivo: sm.motivo || (bloqueada.length ? `espera a: ${bloqueada.join(', ')}` : (!enCurso && sm.estado === 'activa' && sm.espera) || null),
         progreso: { hechos: ests.filter((x) => x === 'hecho').length, total: ests.length, fallidos: ests.filter((x) => x === 'fallido').length },
         actual: enCurso || null, ultimo: sm.ultimo || null, candidatos: await candidatos(m) });
@@ -529,7 +575,7 @@ async function detalleMesa(pid, mid) {
   const m = P.mesas.find((x) => x.id === mid);
   if (!m) throw new Error('mesa no encontrada');
   return { ...m, estado: P.st.mesas[m.id] || { estado: 'activa' }, candidatos: await candidatos(m),
-    encargos: m.encargos.map((e) => ({ ...e, ...(P.st.encargos[e.clave] || { estado: 'pendiente', intentos: [] }) })) };
+    encargos: m.encargos.map((e) => ({ ...e, ruta: m.tipo === 'codigo' ? rutaPieza(m, e) : null, probable: m.modo !== 'piezas' || (!!P.repo && existsSync(path.join(P.repo, 'piezas', piezaDe(e), 'index.html'))), espera: depsEnc(m, e).filter((d) => P.st.encargos[`${m.id}/${d}`]?.estado !== 'hecho'), ...(P.st.encargos[e.clave] || { estado: 'pendiente', intentos: [] }) })) };
 }
 
 // ---------------- HTTP ----------------
@@ -592,7 +638,7 @@ http.createServer(async (req, res) => {
     if ((k = p.match(/^\/api\/mesas\/([\w-]+)\/([\w-]+)\/encargos$/)) && M === 'POST') {
       const b = await cuerpo(req);
       if (!b.titulo || !b.detalle) return json(res, 400, { error: 'falta titulo o detalle' });
-      const e = { id: `u${Date.now().toString(36)}`, titulo: b.titulo, detalle: b.detalle, ...(b.cantidad ? { cantidad: Number(b.cantidad) } : {}) };
+      const e = { id: `u${Date.now().toString(36)}`, titulo: b.titulo, detalle: b.detalle, ...(VER[b.escena] ? { escena: b.escena } : {}), ...(b.cantidad ? { cantidad: Number(b.cantidad) } : {}) };
       await mutar(k[1], async (P) => {
         const m = P.mesas.find((x) => x.id === k[2]); if (!m) throw new Error('mesa no encontrada');
         ((P.st.extras ||= {})[m.id] ||= []).push(e);
@@ -607,6 +653,21 @@ http.createServer(async (req, res) => {
         if (se && se.estado !== 'corriendo') { se.estado = 'pendiente'; se.intentos = []; }
         const m = P.mesas.find((x) => x.id === k[2]); const sm = m && estMesa(P, m);
         if (sm && sm.estado === 'terminada') sm.estado = 'activa';
+      });
+      emitir({ tipo: 'refrescar' }); despachar().catch(() => {});
+      return json(res, 200, { ok: true });
+    }
+    if ((k = p.match(/^\/api\/encargos\/([\w-]+)\/([\w-]+)\/([\w-]+)\/(aprobar|regresar)$/)) && M === 'POST') {
+      const b = await cuerpo(req);
+      const nota = String(b.nota || '').trim().slice(0, 3000);
+      if (k[4] === 'regresar' && nota.length < 5) return json(res, 400, { error: 'di que esta mal, para que el modelo lo corrija' });
+      await mutar(k[1], async (P) => {
+        const se = P.st.encargos[`${k[2]}/${k[3]}`];
+        if (!se || !['por_aprobar', 'hecho'].includes(se.estado)) throw new Error('ese encargo no esta esperando tu revision');
+        if (k[4] === 'aprobar') se.estado = 'hecho';
+        else { (se.notas ||= []).push(nota); se.estado = 'pendiente'; se.intentos = []; }
+        const m = P.mesas.find((x) => x.id === k[2]); const sm = m && estMesa(P, m);
+        if (sm?.estado === 'terminada') sm.estado = 'activa';
       });
       emitir({ tipo: 'refrescar' }); despachar().catch(() => {});
       return json(res, 200, { ok: true });

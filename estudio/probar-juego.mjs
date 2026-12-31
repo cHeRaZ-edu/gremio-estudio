@@ -6,12 +6,15 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import fs from 'node:fs/promises';
 import net from 'node:net';
+import { comandoVite } from './vite.js';
 import path from 'node:path';
 
 const repo = path.resolve(process.argv[2] || '.');
 const captura = path.resolve(process.argv[3] || 'captura.png');
 const EXIGE_INTRO = process.env.GREMIO_EXIGE_INTRO === '1';
 const MIRA_INTRO = !!process.env.GREMIO_EXIGE_INTRO;   // vacio: el juego no tiene intro con imagenes
+const RUTA = (process.env.GREMIO_RUTA || '/').replace(/^\//, '');   // vacio: el juego; piezas/x/: una pieza aislada
+const PANTALLA = process.env.GREMIO_ESCENA === 'pantalla';           // intro, menu...: no lleva canvas a fuerza
 const MAX_INTRO_MS = Number(process.env.GREMIO_MAX_INTRO_MS || 75000);
 const problemas = [], avisos = [], datos = {};
 const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -144,7 +147,9 @@ try {
   if (!ruta) throw new Error('ningun proyecto tiene playwright instalado');
   const mod = await import(pathToFileURL(ruta).href);
   const chromium = mod.chromium || mod.default.chromium;
-  vite = spawn(process.execPath, [path.join(repo, 'node_modules/vite/bin/vite.js'), '--host', '127.0.0.1', '--port', String(puerto), '--strictPort'], { cwd: repo });
+  const cmd = comandoVite(repo, '127.0.0.1', puerto);
+  if (!cmd) throw new Error('el proyecto no tiene vite instalado (node_modules)');
+  vite = spawn(process.execPath, cmd, { cwd: repo });
   vite.stdout.on('data', (d) => { salidaVite += d; });
   vite.stderr.on('data', (d) => { salidaVite += d; });
   const url = `http://127.0.0.1:${puerto}/`;
@@ -166,11 +171,12 @@ try {
     if (m.type() !== 'error' || /Failed to load resource/.test(m.text())) return;
     anotar(IGNORAR.test(m.text()) ? avisos : problemas, `console.error: ${m.text()}`);
   });
+  if (RUTA) p.on('request', (r) => { if (/^\/src\/(main|app)\.js$/.test(new URL(r.url()).pathname)) anotar(problemas, 'la pieza carga src/main.js o src/app.js (el juego completo): debe funcionar sola'); });
   p.on('response', (r) => {
     // vite contesta index.html (200) cuando un archivo no existe: hay que delatarlo
     if (/\.(md|txt|json|png|jpe?g|webp)$/i.test(new URL(r.url()).pathname) && /text\/html/.test(r.headers()['content-type'] || '')) anotar(!EXIGE_INTRO && /intro/.test(r.url()) ? avisos : problemas, `el archivo ${new URL(r.url()).pathname} NO existe (vite devolvio index.html en su lugar)`); if (r.status() >= 400 && !IGNORAR.test(r.url())) anotar(problemas, `HTTP ${r.status()}: ${r.url().replace(url, '/')}`); });
 
-  await p.goto(url, { waitUntil: 'load' });
+  await p.goto(url + RUTA, { waitUntil: 'load' });
   const inicio = Date.now();
   const linea = [];
   const ver = async () => {
@@ -184,24 +190,25 @@ try {
   let v;
   for (let i = 0; i < 12; i++) { v = await ver(); await dormir(300); }   // mirar seguido desde el inicio, sin tocar nada
   // un clic cada segundo y medio, como un jugador que salta las tarjetas
-  while ((v.imagen || !v.canvas) && Date.now() - inicio < MAX_INTRO_MS) {
+  while (!PANTALLA && (v.imagen || !v.canvas) && Date.now() - inicio < MAX_INTRO_MS) {
     await p.mouse.click(240, 135);
     await dormir(1500);
     v = await ver();
   }
-  if (!v.imagen) { await p.mouse.click(240, 135); await dormir(4000); v = await ver(); }
+  if (!PANTALLA && !v.imagen) { await p.mouse.click(240, 135); await dormir(4000); v = await ver(); }
   datos.que_se_vio = linea;
   Object.assign(datos, { canvas_visible: v.canvas, intro_encima: v.imagen, texto_en_pantalla: v.texto, window_game: v.game });
-  if (!v.canvas) anotar(problemas, 'despues de la intro no hay ningun <canvas> visible: el juego 3D no arranco');
-  if (v.imagen) anotar(problemas, 'la intro (o una imagen grande) sigue tapando la pantalla: nunca se quita para dejar ver el juego');
+  if (!PANTALLA && !v.canvas) anotar(problemas, 'despues de la intro no hay ningun <canvas> visible: el juego 3D no arranco');
+  if (!PANTALLA && v.imagen) anotar(problemas, 'la intro (o una imagen grande) sigue tapando la pantalla: nunca se quita para dejar ver el juego');
   if (MIRA_INTRO && !datos.vio_intro) anotar(EXIGE_INTRO ? problemas : avisos, 'no aparecio la intro con imagenes al abrir el juego: debe conservarse');
 
   // pausar el dibujo antes de la captura: sin GPU un juego pesado nunca deja tomarla
   await p.evaluate(() => { window.__prueba.pedir = true; });
-  await p.waitForFunction(() => window.__prueba.foto, null, { timeout: 40000, polling: 300 }).catch(() => {});
+  if (v.canvas) await p.waitForFunction(() => window.__prueba.foto, null, { timeout: 40000, polling: 300 }).catch(() => {});
   const S = await p.evaluate(() => { window.__prueba.pausa = true; const { cuadros, ms, foto } = window.__prueba; return { cuadros, ms, foto }; });
   datos.cuadros_dibujados = S.cuadros; datos.ms_por_cuadro = S.ms;
   if (v.canvas && !S.cuadros) anotar(problemas, 'el canvas existe pero no se dibujo ni un cuadro: falta el ciclo con requestAnimationFrame');
+  if (PANTALLA) await p.evaluate(() => { window.__prueba.pausa = false; });
   const png = await p.screenshot({ timeout: 20000 }).catch((e) => { if (S.foto) return Buffer.from(S.foto, 'base64'); throw e; });
   await fs.mkdir(path.dirname(captura), { recursive: true });
   await fs.writeFile(captura, png);
