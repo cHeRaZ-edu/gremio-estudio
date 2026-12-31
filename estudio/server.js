@@ -167,6 +167,8 @@ async function despacharUnaVez() {
     if (L.enLinea && !L.labCorriendo && !enUsoAjeno(t, L)) libres.push(t);
   }
 
+  await rescatarPendientes();
+
   // trabajo listo para correr: siguiente encargo pendiente de cada mesa activa
   const listos = [];
   for (const pid of Object.keys(await proyectosCfg())) {
@@ -178,7 +180,18 @@ async function despacharUnaVez() {
       if (sm.estado !== 'activa') continue;
       if ((m.despues_de || []).some((d) => P.st.mesas[d]?.estado !== 'terminada')) continue;
       const vivos = m.encargos.filter((e) => ['pendiente', 'corriendo'].includes(estEnc(P, e).estado));
-      const pend = vivos.find((e) => depsEnc(m, e).every((d) => P.st.encargos[`${m.id}/${d}`]?.estado === 'hecho'));
+      const puestos = vivos.filter((e) => depsEnc(m, e).every((d) => P.st.encargos[`${m.id}/${d}`]?.estado === 'hecho'));
+      let pend = puestos[0];
+      // piezas independientes: si la primera espera una maquina ocupada, adelantar otra que si pueda correr ya
+      if (pend && m.modo === 'piezas' && !vivos.some((e) => estEnc(P, e).estado === 'corriendo')) {
+        const cs = await candidatos(m);
+        const puede = (e) => {
+          const ya = new Set(estEnc(P, e).intentos.map((i) => i.llave));
+          const quedan = cs.filter((c) => !ya.has(llaveCand(c)));
+          return quedan.some((c) => libres.some((t) => t.id === c.taller) && c.puntaje >= quedan[0].puntaje - (m.tolerancia ?? 15));
+        };
+        pend = puestos.find(puede) || pend;
+      }
       if (!pend && (vivos.length || m.encargos.some((e) => estEnc(P, e).estado === 'por_aprobar'))) continue;   // falta que Edu apruebe
       if (!pend) { if (m.encargos.length) { sm.estado = 'terminada'; sm.motivo = null; emitir({ tipo: 'refrescar' }); } continue; }
       const se = estEnc(P, pend);
@@ -239,6 +252,42 @@ async function despacharUnaVez() {
     const s = sesiones.get(t.id);
     if (s && !ocupados.has(t.id) && Date.now() - s.ultimoUso > REPOSO_MIN * 60000) await soltar(t);
   }
+}
+
+// piezas que fallaron pero dejaron avance guardado: se vuelven a probar sin modelo ni GPU, una sola vez por intento
+async function rescatarPendientes() {
+  for (const pid of Object.keys(await proyectosCfg())) {
+    const P = await proyecto(pid).catch(() => null);
+    if (!P?.repo || P.st.pausado || repos.has(P.repo)) continue;
+    for (const m of P.mesas.filter((x) => x.modo === 'piezas' && ['activa', 'suspendida'].includes(estMesa(P, x).estado))) {
+      const e = m.encargos.find((x) => { const s = estEnc(P, x); return ['pendiente', 'fallido'].includes(s.estado) && s.intentos.length > (s.rescatado || 0) && !s.notas?.length; });
+      if (!e) continue;
+      repos.add(P.repo);
+      rescatar(pid, m, e).catch((err) => console.error('rescatar:', err.message)).finally(() => { repos.delete(P.repo); emitir({ tipo: 'refrescar' }); setTimeout(() => despachar().catch(() => {}), 1000); });
+      break;
+    }
+  }
+}
+async function rescatar(pid, m, e) {
+  const antes = await mutar(pid, async (P) => { const s = estEnc(P, e); const a = s.estado; s.estado = 'corriendo'; s.rescatado = s.intentos.length; return a; });
+  emitir({ tipo: 'refrescar' });
+  const P = await proyecto(pid);
+  const modelo = P.st.encargos[e.clave].intentos.at(-1).modelo;
+  const arch = path.join(P.raiz, '.gremio', 'logs', `${m.id}__${e.id}.jsonl`);
+  let cola = Promise.resolve();
+  const log = (ev) => { const full = { proyecto: pid, mesa: m.id, encargo: e.id, t: ahora(), ...ev }; cola = cola.then(() => fs.appendFile(arch, JSON.stringify(full) + '\n')).catch(() => {}); emitir(full); };
+  let r = { ok: false };
+  try { await fs.mkdir(path.dirname(arch), { recursive: true }); await fs.mkdir(path.join(P.raiz, m.carpeta), { recursive: true }); r = await trabajoCodigo({ modelo }, P, m, e, log, true); }
+  catch (err) { log({ tipo: 'error', texto: `rescate: ${err.message.slice(0, 200)}` }); }
+  await mutar(pid, async (P2) => {
+    const s = estEnc(P2, e);
+    if (!r.ok) { s.estado = antes; return; }
+    s.estado = 'por_aprobar';
+    s.resultado = { archivos: r.archivos || [], resumen: r.resumen, modelo, commit: r.commit || null };
+    const sm = estMesa(P2, m);
+    Object.assign(sm, { estado: 'activa', motivo: null, ultimo: { encargo: e.id, titulo: e.titulo, ...s.resultado, fecha: ahora() } });
+  });
+  log({ tipo: 'terminado', ok: r.ok, texto: r.ok ? r.resumen : 'el avance guardado todavia no pasa la prueba: sigue un modelo' });
 }
 
 async function soltar(t) {
@@ -318,6 +367,7 @@ async function correr(t, pid, mesaId, encId, cand) {
       se2.resultado = { archivos: r.archivos || [], resumen: r.resumen || '', modelo: cand.nombre, taller: t.id, commit: r.commit || null };
       Object.assign(estMesa(P2, m), { ultimo: { encargo: encId, titulo: e.titulo, ...se2.resultado, fecha: ahora() } });
     } else {
+      se2.rescatado = se2.intentos.length;   // el modelo ya hizo su ultima revision: no hace falta otra
       se2.estado = 'pendiente';      // el despachador prueba el siguiente candidato o suspende la mesa
     }
   });
@@ -418,7 +468,7 @@ function reglasPieza(m, e, P) {
   ].filter(Boolean).join('\n');
 }
 
-async function trabajoCodigo(taller, P, m, e, log) {
+async function trabajoCodigo(taller, P, m, e, log, soloRescate = false) {
   if (!P.repo) return { ok: false, motivo: 'el proyecto no tiene repo de codigo' };
   const pieza = piezaDe(e);
   const detalle = [e.detalle, m.modo === 'piezas' ? reglasPieza(m, e, P) : '',
@@ -480,6 +530,11 @@ async function trabajoCodigo(taller, P, m, e, log) {
       await sh('git', ['reset', '--hard', '-q'], { cwd: P.repo }).catch(() => {});
       log({ tipo: 'error', texto: `no se pudo recuperar el avance: ${(err.stderr || err.message).slice(0, 200)}` });
     }
+  }
+  if (!r && soloRescate) {      // sin modelo: dejar limpio, el avance sigue en el stash
+    await sh('git', ['reset', '--hard', '-q'], { cwd: P.repo });
+    await sh('git', ['clean', '-fdq', '--', `piezas/${pieza}`, `src/piezas/${pieza}`, `src/piezas/${pieza}.js`], { cwd: P.repo });
+    return { ok: false };
   }
   if (!r) {
     r = await correrEncargo({ probar, encargo, taller, repo: P.repo, raiz: P.raiz, assets: resumenAssets(P), maxPasos: e.max_pasos || m.max_pasos || 40, log, cancelado: () => false });
