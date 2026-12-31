@@ -160,9 +160,12 @@ async function apagarLab(t) {
   const d = t.lab_dir || '~/lab';
   labAplicado.set(t.id, Date.now());
   try {
-    await remoto(t, `echo ${NUNCA} > ${d}/.ultimo_ciclo && sudo -n systemctl stop lab-modelos && sudo -n systemctl stop lab-generativos`, 120000);
+    // detener puede tardar minutos (el lab cierra su modelo y regresa el servicio): se deja corriendo alla y solo se
+    // esperan unos segundos por si sudo se niega. sostenerLab revisa despues que de verdad haya parado
+    const aviso = `${d}/.gremio_apagar.log`;
+    await remoto(t, `echo ${NUNCA} > ${d}/.ultimo_ciclo || exit 1; nohup sh -c "sudo -n systemctl stop lab-modelos; sudo -n systemctl stop lab-generativos" > ${aviso} 2>&1 < /dev/null & sleep 4; if grep -iE "password|not allowed|contrase|permitid" ${aviso} >&2; then exit 1; fi`, 40000);
     return null;
-  } catch (err) { labAplicado.set(t.id, Date.now()); return `${t.id}: ${(err.stderr || err.message).trim().split('\n').pop().slice(0, 200)}`; }
+  } catch (err) { labAplicado.set(t.id, Date.now()); return `${t.id}: ${err.killed ? 'no contesto a tiempo' : (err.stderr || err.message).trim().split('\n').pop().slice(0, 200)}`; }
   finally { cacheLab.delete(t.id); }
 }
 async function prenderLab(t) {
