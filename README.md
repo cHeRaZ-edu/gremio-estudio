@@ -56,3 +56,9 @@ Abre http://192.168.50.47:8095 y dale **Encender fábrica**.
 
 Una mesa de codigo con `"prueba": "juego"` no termina hasta que el juego abre en chromium, pasa la intro, no tiene errores de consola y se ve algo en pantalla. La captura queda en la carpeta de la mesa.
 A mano: `node estudio/probar-juego.mjs ~/gremio/backrooms /tmp/captura.png`
+
+## Crear un proyecto
+
+En el tablero, **+ Nuevo proyecto**: nombre, 2D o 3D y la idea. Se crea completo en `~/gremio/proyectos/<id>/` (plan, repo del juego en `juego/`, assets y estado); no hay que clonar ni editar este repo.
+Todos los proyectos comparten las maquinas y se turnan por encargo. Si una maquina esta ocupada, con mas de 25% de GPU en otra cosa o apagada, su trabajo espera y sigue solo.
+El boton **Jugar** abre el juego del proyecto en el puerto 5180 (uno a la vez).

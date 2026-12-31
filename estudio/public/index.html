@@ -50,13 +50,15 @@
   #log div { white-space:pre-wrap; word-break:break-word; border-bottom:1px solid #1b1e24; padding:1px 0; }
   .l-error{color:var(--mal)} .l-terminado{color:var(--ok)} .l-modelo{color:var(--aviso)} .l-herramienta{color:var(--acento)} .l-asset{color:#f39bd0} .l-paso,.l-contexto{color:var(--tenue)}
   #feed { font:12px/1.5 ui-monospace, monospace; color:var(--tenue); max-height:120px; overflow:auto; background:var(--panel); border:1px solid var(--borde); border-radius:8px; padding:8px; }
+  #dlgNuevo { background:var(--panel); color:var(--texto); border:1px solid var(--borde); border-radius:10px; width:min(560px,94vw); padding:18px; } #dlgNuevo::backdrop { background:#000a; }
+  #dlgNuevo h2 { margin:0 0 10px; font-size:17px; } #dlgNuevo label { display:block; margin-bottom:10px; color:var(--tenue); font-size:12px; } #dlgNuevo input, #dlgNuevo textarea, select { display:block; width:100%; margin-top:4px; background:#252a32; color:var(--texto); border:1px solid var(--borde); border-radius:5px; padding:6px 9px; font:14px/1.45 system-ui; }
   #zoom { position:fixed; inset:0; background:#000d; display:none; align-items:center; justify-content:center; z-index:9; cursor:zoom-out; } #zoom img { max-width:94vw; max-height:94vh; }
 </style>
 </head>
 <body>
 <header>
   <h1>Gremio</h1><span class="sub">mesas de trabajo · tú y yo hacemos el plan, el despachador reparte el cómputo</span>
-  <div class="interruptor"><span id="estadoFabrica" class="tenue"></span><button id="btnFabrica">…</button></div>
+  <div class="interruptor"><span id="estadoFabrica" class="tenue"></span><button id="btnNuevo">+ Nuevo proyecto</button><button id="btnFabrica">…</button></div>
 </header>
 <main>
   <div class="maquinas" id="maquinas"></div>
@@ -65,6 +67,15 @@
 </main>
 <aside id="detalle"></aside>
 <div id="zoom"><img alt=""></div>
+<dialog id="dlgNuevo"><form id="nuevoProy">
+  <h2>Nuevo proyecto</h2>
+  <label>Nombre<input type="text" name="nombre" required maxlength="60"></label>
+  <label>Tipo<select name="tipo"><option value="3d">Juego web 3D</option><option value="2d">Juego web 2D</option></select></label>
+  <label>La idea<textarea name="idea" required minlength="20" style="min-height:170px" placeholder="De qué trata, qué hace el jugador, cómo se gana o se pierde, qué se ve y qué NO lleva."></textarea></label>
+  <p class="tenue">Se crean su carpeta, su repo y sus mesas. Primero se hace jugable con formas simples; la mesa de arte empieza en pausa.</p>
+  <div class="motivo" id="errNuevo"></div>
+  <div class="fila" style="justify-content:flex-end"><button type="button" id="cancelarNuevo">Cancelar</button><button class="on" id="crearNuevo">Crear</button></div>
+</form></dialog>
 
 <script>
 const $ = (s) => document.querySelector(s);
@@ -85,16 +96,18 @@ async function refrescar() {
   $('#maquinas').innerHTML = V.talleres.map((t) => `
     <div class="maquina">
       <div class="fila"><span class="punto ${t.labCorriendo ? 'lab' : t.enLinea ? 'si' : ''}"></span><b>${esc(t.id)}</b>
-        <span class="chip">${!t.enLinea ? 'sin conexión al lab' : t.labCorriendo ? 'lab-modelos probando' : t.ocupado ? 'trabajando' : t.sesion ? 'reservada' : 'libre'}</span>
+        <span class="chip">${!t.enLinea ? 'sin conexión al lab' : t.labCorriendo ? 'lab-modelos probando' : t.ocupado ? 'trabajando' : t.enUso ? 'en uso por otra cosa · esperando' : t.sesion ? 'reservada' : 'libre'}</span>
         <label class="tenue" style="margin-left:auto"><input type="checkbox" data-hab="${esc(t.id)}" ${t.habilitado ? 'checked' : ''}> usar</label></div>
       <div class="tenue">${esc(t.nota)}${t.gpu ? ` · GPU ${t.gpu.uso}% · ${Math.round(t.gpu.usada / 1024 * 10) / 10}/${Math.round(t.gpu.total / 1024)} GB` : ''}</div>
       ${t.ocupado ? `<div class="tenue">▸ ${esc(t.ocupado.modelo)} en ${esc(t.ocupado.clave)}</div>` : ''}
       ${t.sesion && !t.ocupado ? `<div class="tenue">cargado: ${esc(t.sesion.modelo || '(VRAM libre)')} <button class="peq" data-soltar="${esc(t.id)}">Soltar</button></div>` : ''}
     </div>`).join('');
   $('#proyectos').innerHTML = V.proyectos.map((p) => `
-    <h2 style="margin:6px 0 10px;font-size:15px">${esc(p.nombre)} ${p.error ? `<span class="motivo">${esc(p.error)}</span>` : ''}</h2>
+    <h2 style="margin:14px 0 10px;font-size:15px">${esc(p.nombre)} ${p.error ? `<span class="motivo">${esc(p.error)}</span>` : `<button class="peq" data-jugar="${esc(p.id)}">🎮 Jugar</button> <button class="peq" data-pproy="${esc(p.id)}">${p.pausado ? '▶ Continuar proyecto' : '⏸ Pausar proyecto'}</button>${p.pausado ? ' <span class="chip">en pausa</span>' : ''}`}</h2>
     <div class="grid">${p.mesas.map((m) => tarjeta(p.id, m)).join('')}</div>`).join('');
-  if (abierta) cargarDetalle(abierta.pid, abierta.mid, false);
+  // no redibujar el panel si se esta escribiendo un encargo: se perderia el texto
+  const f = $('#nuevoEnc'); const escribiendo = f && [...f.querySelectorAll('input[type=text],textarea')].some((x) => x.value || x === document.activeElement);
+  if (abierta && !escribiendo) cargarDetalle(abierta.pid, abierta.mid, false);
 }
 
 function tarjeta(pid, m) {
@@ -106,7 +119,7 @@ function tarjeta(pid, m) {
     ultimo = /\.png$/i.test(a) ? `<div class="ultimo"><img src="${archivo(pid, a)}" alt="" loading="lazy"></div>` : `<div class="ultimo"><pre data-texto="${esc(pid)}|${esc(a)}">…</pre></div>`;
   }
   return `
-    <div class="mesa ${esc(m.estado)} ${abierta?.mid === m.id ? 'sel' : ''}" data-mesa="${esc(pid)}|${esc(m.id)}">
+    <div class="mesa ${esc(m.estado)} ${abierta?.mid === m.id && abierta?.pid === pid ? 'sel' : ''}" data-mesa="${esc(pid)}|${esc(m.id)}">
       <div class="fila"><h3>${esc(m.nombre)}</h3></div>
       <div class="fila"><span class="chip s-${esc(m.estado)}">${esc(m.estado)}</span><span class="chip t-${esc(m.tipo)}">${esc(m.tipo)}</span>
         <span class="tenue">${m.progreso.hechos}/${m.progreso.total}${m.progreso.fallidos ? ` · ${m.progreso.fallidos} fallido` : ''}</span></div>
@@ -205,6 +218,14 @@ document.addEventListener('click', async (ev) => {
   const b = ev.target.closest('button'); if (!b) return;
   try {
     if (b.id === 'btnFabrica') { await api('/api/fabrica', { method: 'POST', body: JSON.stringify({ encendida: !V.fabrica }) }); await refrescar(); }
+    else if (b.id === 'btnNuevo') { $('#errNuevo').textContent = ''; $('#dlgNuevo').showModal(); }
+    else if (b.id === 'cancelarNuevo') { $('#dlgNuevo').close(); }
+    else if (b.dataset.jugar) {
+      const w = window.open('', '_blank');      // abrir ya: despues de esperar, el navegador lo bloquea
+      try { const { puerto } = await api(`/api/proyectos/${b.dataset.jugar}/jugar`, { method: 'POST' }); const u = `http://${location.hostname}:${puerto}/`; if (w) w.location = u; else location.href = u; }
+      catch (e) { w?.close(); throw e; }
+    }
+    else if (b.dataset.pproy) { const p = V.proyectos.find((x) => x.id === b.dataset.pproy); await api(`/api/proyectos/${p.id}`, { method: 'POST', body: JSON.stringify({ pausado: !p.pausado }) }); await refrescar(); }
     else if (b.id === 'cerrar') { $('#detalle').classList.remove('abierto'); abierta = null; logActual = null; }
     else if (b.dataset.soltar) { await api(`/api/talleres/${b.dataset.soltar}/soltar`, { method: 'POST' }); await refrescar(); }
     else if (b.dataset.mestado) { await api(`/api/mesas/${abierta.pid}/${abierta.mid}`, { method: 'POST', body: JSON.stringify({ estado: b.dataset.mestado }) }); await refrescar(); }
@@ -216,10 +237,17 @@ document.addEventListener('change', async (ev) => {
   if (ev.target.dataset.hab) { await api(`/api/talleres/${ev.target.dataset.hab}`, { method: 'POST', body: JSON.stringify({ habilitado: ev.target.checked }) }); refrescar(); }
 });
 document.addEventListener('submit', async (ev) => {
+  if (ev.target.id === 'nuevoProy') {
+    ev.preventDefault();
+    const c = $('#crearNuevo'); c.disabled = true; c.textContent = 'Creando… (puede tardar un par de minutos)'; $('#errNuevo').textContent = '';
+    try { await api('/api/proyectos', { method: 'POST', body: JSON.stringify(Object.fromEntries(new FormData(ev.target))) }); ev.target.reset(); $('#dlgNuevo').close(); await refrescar(); }
+    catch (e) { $('#errNuevo').textContent = e.message; }
+    c.disabled = false; c.textContent = 'Crear'; return;
+  }
   if (ev.target.id !== 'nuevoEnc') return;
   ev.preventDefault();
   const f = Object.fromEntries(new FormData(ev.target));
-  try { await api(`/api/mesas/${abierta.pid}/${abierta.mid}/encargos`, { method: 'POST', body: JSON.stringify(f) }); await refrescar(); } catch (e) { alert(e.message); }
+  try { await api(`/api/mesas/${abierta.pid}/${abierta.mid}/encargos`, { method: 'POST', body: JSON.stringify(f) }); ev.target.reset(); document.activeElement?.blur(); await refrescar(); } catch (e) { alert(e.message); }
 });
 $('#zoom').onclick = () => { $('#zoom').style.display = 'none'; };
 
@@ -228,8 +256,8 @@ let pendiente = null;
 fuente.onmessage = (m) => {
   const ev = JSON.parse(m.data);
   if (ev.tipo === 'refrescar') { clearTimeout(pendiente); pendiente = setTimeout(() => refrescar().then(cargarTextos), 300); return; }
-  if (['inicio', 'terminado', 'mesa', 'taller', 'fabrica', 'error'].includes(ev.tipo)) feed(`${ev.mesa ? ev.mesa + ' · ' : ''}${ev.taller ? ev.taller + ' · ' : ''}${ev.texto || ''}`);
-  if (logActual && ev.mesa === logActual.mid && ev.encargo === logActual.eid) { $('#log').append(lineaLog(ev)); $('#log').scrollTop = 1e9; }
+  if (['inicio', 'terminado', 'mesa', 'taller', 'fabrica', 'error'].includes(ev.tipo)) feed(`${ev.proyecto ? ev.proyecto + ' · ' : ''}${ev.mesa ? ev.mesa + ' · ' : ''}${ev.taller ? ev.taller + ' · ' : ''}${ev.texto || ''}`);
+  if (logActual && ev.proyecto === logActual.pid && ev.mesa === logActual.mid && ev.encargo === logActual.eid) { $('#log').append(lineaLog(ev)); $('#log').scrollTop = 1e9; }
 };
 refrescar().then(cargarTextos);
 setInterval(() => refrescar().then(cargarTextos).catch(() => {}), 20000);

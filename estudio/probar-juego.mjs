@@ -10,7 +10,8 @@ import path from 'node:path';
 
 const repo = path.resolve(process.argv[2] || '.');
 const captura = path.resolve(process.argv[3] || 'captura.png');
-const EXIGE_INTRO = process.env.GREMIO_EXIGE_INTRO !== '0';
+const EXIGE_INTRO = process.env.GREMIO_EXIGE_INTRO === '1';
+const MIRA_INTRO = !!process.env.GREMIO_EXIGE_INTRO;   // vacio: el juego no tiene intro con imagenes
 const MAX_INTRO_MS = Number(process.env.GREMIO_MAX_INTRO_MS || 75000);
 const problemas = [], avisos = [], datos = {};
 const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -71,8 +72,13 @@ async function fin() {
 }
 
 try {
-  const req = createRequire(path.join(repo, 'package.json'));
-  const mod = await import(pathToFileURL(req.resolve('playwright')).href);
+  // playwright: el del repo o, si no trae, el de otro proyecto del estudio
+  let ruta;
+  for (const r of [repo, ...(process.env.GREMIO_REPOS || '').split(path.delimiter).filter(Boolean)]) {
+    try { ruta = createRequire(path.join(r, 'package.json')).resolve('playwright'); break; } catch { /* siguiente */ }
+  }
+  if (!ruta) throw new Error('ningun proyecto tiene playwright instalado');
+  const mod = await import(pathToFileURL(ruta).href);
   const chromium = mod.chromium || mod.default.chromium;
   vite = spawn(process.execPath, [path.join(repo, 'node_modules/vite/bin/vite.js'), '--host', '127.0.0.1', '--port', String(puerto), '--strictPort'], { cwd: repo });
   vite.stdout.on('data', (d) => { salidaVite += d; });
@@ -123,7 +129,7 @@ try {
   Object.assign(datos, { canvas_visible: v.canvas, intro_encima: v.imagen, texto_en_pantalla: v.texto, window_game: v.game });
   if (!v.canvas) anotar(problemas, 'despues de la intro no hay ningun <canvas> visible: el juego 3D no arranco');
   if (v.imagen) anotar(problemas, 'la intro (o una imagen grande) sigue tapando la pantalla: nunca se quita para dejar ver el juego');
-  if (!datos.vio_intro) anotar(EXIGE_INTRO ? problemas : avisos, 'no aparecio la intro con imagenes al abrir el juego: debe conservarse');
+  if (MIRA_INTRO && !datos.vio_intro) anotar(EXIGE_INTRO ? problemas : avisos, 'no aparecio la intro con imagenes al abrir el juego: debe conservarse');
 
   // pausar el dibujo antes de la captura: sin GPU un juego pesado nunca deja tomarla
   await p.evaluate(() => { window.__prueba.pedir = true; });
@@ -145,7 +151,7 @@ try {
     return { brillo: Math.round(s / n), contraste: Math.round(Math.sqrt(Math.max(0, s2 / n - (s / n) ** 2)) * 10) / 10, color_promedio: [r, ve, a].map((x) => Math.round(x / n)) };
   }, png.toString('base64'));
   Object.assign(datos, px);
-  if (px.contraste < 5) anotar(problemas, `la pantalla es de un solo color (promedio rgb ${px.color_promedio.join(',')}): no se ven pasillos. Si el color es el de la pared, el jugador aparece pegado a un muro o dentro de el; si no, revisa camara, luces, tamano del canvas, que se llame a render en cada cuadro y que los chunks se agreguen a la escena`);
+  if (px.contraste < 5) anotar(problemas, `la pantalla es de un solo color (promedio rgb ${px.color_promedio.join(',')}): no se ve el juego. Si es 3D y el color es el de una pared, el jugador aparece pegado a un muro o dentro de el; si no, revisa camara, luces, tamano del canvas, que se llame a render en cada cuadro y que los objetos se agreguen a la escena`);
   else if (px.brillo < 12) anotar(problemas, `la pantalla esta casi negra (brillo ${px.brillo} de 255): faltan luces o la camara esta dentro de una pared`);
 } catch (e) { anotar(problemas, `la prueba fallo: ${e.message}`); }
 await fin();

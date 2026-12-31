@@ -5,15 +5,17 @@ import fs from 'node:fs/promises';
 import { createReadStream, existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { correrEncargo, chat, extraerJSON } from './runner.js';
+import { listarProyectos, crearProyecto } from './proyectos.js';
 
 const sh = promisify(execFile);
 const AQUI = path.dirname(fileURLToPath(import.meta.url));
 const RAIZ = path.resolve(AQUI, '..');
 const PUERTO = Number(process.env.PORT || 8095);
 const TICK_S = Number(process.env.GREMIO_TICK || 15);
+const GPU_OCUPADA = Number(process.env.GREMIO_GPU_OCUPADA || 25);   // % de uso ajeno a partir del cual se espera
 const REPOSO_MIN = Number(process.env.GREMIO_REPOSO_MIN || 10);   // sin trabajo -> se suelta la maquina
 
 const leerJSON = async (p, defecto) => { try { return JSON.parse(await fs.readFile(p, 'utf8')); } catch { return defecto; } };
@@ -22,7 +24,8 @@ const ahora = () => new Date().toISOString();
 const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;   // comillas para shell
 
 const talleresCfg = () => leerJSON(path.join(RAIZ, 'config', 'talleres.json'), []);
-const proyectosCfg = () => leerJSON(path.join(RAIZ, 'config', 'proyectos.json'), {});
+const BASE_PROYECTOS = path.resolve(process.env.GREMIO_PROYECTOS || path.join(RAIZ, '..', 'proyectos'));
+const proyectosCfg = async () => ({ ...await listarProyectos(BASE_PROYECTOS), ...await leerJSON(path.join(RAIZ, 'config', 'proyectos.json'), {}) });
 const ARCH_ESTUDIO = path.join(AQUI, 'estado.json');
 
 // ---------------- estado global y por proyecto ----------------
@@ -134,6 +137,9 @@ const sesiones = new Map();     // tallerId -> { modelo (rel) | null, ultimoUso 
 const clientes = new Set();
 function emitir(ev) { const l = `data: ${JSON.stringify(ev)}\n\n`; for (const c of clientes) c.write(l); }
 
+// la GPU trabaja en algo que no es del gremio (chat, OpenCode, otro programa)
+const enUsoAjeno = (t, L) => !ocupados.has(t.id) && L.enLinea && Number(L.gpu?.uso) > GPU_OCUPADA;
+
 const llaveCand = (c) => `${c.taller}|${c.modelo}`;
 
 let despachando = false;
@@ -151,7 +157,7 @@ async function despacharUnaVez() {
   for (const t of ts) {
     if (ocupados.has(t.id)) continue;
     const L = await infoLab(t, true);
-    if (L.enLinea && !L.labCorriendo) libres.push(t);
+    if (L.enLinea && !L.labCorriendo && !enUsoAjeno(t, L)) libres.push(t);
   }
 
   // trabajo listo para correr: siguiente encargo pendiente de cada mesa activa
@@ -159,6 +165,7 @@ async function despacharUnaVez() {
   for (const pid of Object.keys(await proyectosCfg())) {
     try { await mutar(pid, async (P) => {
     for (const m of P.mesas) {
+      if (P.st.pausado) break;
       const sm = estMesa(P, m);
       if (sm.estado !== 'activa') continue;
       if ((m.despues_de || []).some((d) => P.st.mesas[d]?.estado !== 'terminada')) continue;
@@ -170,7 +177,12 @@ async function despacharUnaVez() {
       const cands = await candidatos(m);
       const probados = new Set(se.intentos.map((i) => i.llave));
       const sig = cands.find((c) => !probados.has(llaveCand(c)));
+      sm.espera = null;
       if (!sig) {
+        // una maquina apagada que aun no lo intenta no es una falla: se espera a que vuelva
+        const apagadas = [];
+        for (const t of ts) if (!(await infoLab(t)).enLinea && !se.intentos.some((i) => i.taller === t.id)) apagadas.push(t.id);
+        if (apagadas.length) { sm.espera = `espera a que vuelva: ${apagadas.join(', ')} (apagada o sin conexion)`; continue; }
         const ultimo = se.intentos.at(-1)?.motivo || (cands.length ? 'fallaron todos los candidatos' : 'no hay candidatos en linea para esta mesa');
         se.estado = 'fallido';
         Object.assign(sm, { estado: 'suspendida', motivo: `${pend.id}: ${ultimo}`, desde: ahora() });
@@ -283,6 +295,10 @@ async function correr(t, pid, mesaId, encId, cand) {
     log({ tipo: 'error', texto: r.motivo });
   }
   if (!r.ok && /lab esta ocupado/.test(r.motivo || '')) r.ocupado = true;
+  if (!r.ok && !r.ocupado && !(await infoLab(t, true)).enLinea) {      // se apago a medio trabajo: tampoco cuenta como intento
+    r.ocupado = true; sesiones.delete(t.id);
+    log({ tipo: 'error', texto: `${t.id} se desconecto a medio encargo: se repite cuando vuelva` });
+  }
 
   await mutar(pid, async (P2) => {
     const se2 = estEnc(P2, { clave: `${mesaId}/${encId}` });
@@ -361,7 +377,7 @@ async function trabajoImagen(t, P, m, e, cand, destino, log) {
 async function probarJuego(repo, captura, exigeIntro) {
   let d;
   try {
-    const { stdout } = await sh(process.execPath, [path.join(AQUI, 'probar-juego.mjs'), repo, captura], { timeout: 270000, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, GREMIO_EXIGE_INTRO: exigeIntro ? '1' : '0' } });
+    const { stdout } = await sh(process.execPath, [path.join(AQUI, 'probar-juego.mjs'), repo, captura], { timeout: 270000, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, GREMIO_EXIGE_INTRO: exigeIntro === undefined ? '' : exigeIntro ? '1' : '0', GREMIO_REPOS: Object.values(await proyectosCfg()).map((c) => c.repo).filter(Boolean).join(path.delimiter) } });
     d = JSON.parse(stdout.trim().split('\n').pop());
   } catch (err) { d = { ok: false, problemas: [`no se pudo probar: ${(err.stderr || err.message).slice(-400)}`], avisos: [], datos: {} }; }
   const texto = [d.ok ? 'OK: el juego abre y se ve algo en pantalla.' : 'FALLA:', ...d.problemas.map((x) => `- ${x}`), ...d.avisos.map((x) => `aviso: ${x}`), `datos: ${JSON.stringify(d.datos)}`].join('\n');
@@ -455,13 +471,35 @@ async function trabajoPlan(taller, P, m, e, log) {
   return { ok: true, resumen: `${n} encargos repartidos` };
 }
 
+// ---------------- jugar: un servidor de vite a la vez, abierto a la red local ----------------
+const PUERTO_JUEGO = Number(process.env.GREMIO_PUERTO_JUEGO || 5180);
+let juego = null;
+async function jugar(pid) {
+  const P = await proyecto(pid);
+  if (juego?.pid === pid && juego.hijo.exitCode === null && juego.hijo.signalCode === null) return PUERTO_JUEGO;
+  if (juego && juego.hijo.exitCode === null && juego.hijo.signalCode === null) await new Promise((r) => { juego.hijo.once('exit', r); juego.hijo.kill('SIGKILL'); });
+  const vite = P.repo && path.join(P.repo, 'node_modules/vite/bin/vite.js');
+  if (!vite || !existsSync(vite)) throw new Error('este proyecto no tiene un juego web instalado');
+  const hijo = spawn(process.execPath, [vite, '--host', '0.0.0.0', '--port', String(PUERTO_JUEGO), '--strictPort'], { cwd: P.repo, stdio: 'ignore' });
+  hijo.on('error', () => {});
+  juego = { pid, hijo };
+  for (let i = 0; i < 40 && hijo.exitCode === null; i++) {
+    if (await fetch(`http://127.0.0.1:${PUERTO_JUEGO}/`).then(() => true, () => false)) return PUERTO_JUEGO;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  hijo.kill('SIGKILL');
+  throw new Error(`no se pudo abrir el juego en el puerto ${PUERTO_JUEGO}`);
+}
+process.on('exit', () => juego?.hijo.kill('SIGKILL'));
+for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => process.exit(0));
+
 // ---------------- vista ----------------
 async function vista() {
   const est = await estudio();
   const ts = await talleresCfg();
   const talleres = await Promise.all(ts.map(async (t) => {
     const L = await infoLab(t);
-    return { id: t.id, nota: t.nota || '', enLinea: L.enLinea, labCorriendo: !!L.labCorriendo, gpu: L.gpu,
+    return { id: t.id, nota: t.nota || '', enLinea: L.enLinea, labCorriendo: !!L.labCorriendo, enUso: enUsoAjeno(t, L), gpu: L.gpu,
       habilitado: est.talleres[t.id]?.habilitado !== false, ocupado: ocupados.get(t.id) || null,
       sesion: sesiones.has(t.id) ? { modelo: sesiones.get(t.id).modelo } : null };
   }));
@@ -475,12 +513,12 @@ async function vista() {
       const enCurso = [...ocupados.values()].find((o) => o.proyecto === pid && o.clave.startsWith(`${m.id}/`));
       const bloqueada = (m.despues_de || []).filter((d) => P.st.mesas[d]?.estado !== 'terminada');
       mesas.push({ id: m.id, nombre: m.nombre || m.id, tipo: m.tipo, objetivo: m.objetivo || '', carpeta: m.carpeta,
-        estado: enCurso ? 'trabajando' : (sm.estado === 'activa' && bloqueada.length ? 'esperando' : sm.estado),
-        motivo: sm.motivo || (bloqueada.length ? `espera a: ${bloqueada.join(', ')}` : null),
+        estado: enCurso ? 'trabajando' : (sm.estado === 'activa' && (bloqueada.length || sm.espera) ? 'esperando' : sm.estado),
+        motivo: sm.motivo || (bloqueada.length ? `espera a: ${bloqueada.join(', ')}` : (!enCurso && sm.estado === 'activa' && sm.espera) || null),
         progreso: { hechos: ests.filter((x) => x === 'hecho').length, total: ests.length, fallidos: ests.filter((x) => x === 'fallido').length },
         actual: enCurso || null, ultimo: sm.ultimo || null, candidatos: await candidatos(m) });
     }
-    proyectos.push({ id: pid, nombre: P.plan.nombre || pid, mesas });
+    proyectos.push({ id: pid, nombre: P.plan.nombre || pid, pausado: !!P.st.pausado, repo: P.repo, mesas });
   }
   return { fabrica: est.fabrica, talleres, proyectos, tick: TICK_S };
 }
@@ -584,6 +622,20 @@ http.createServer(async (req, res) => {
       await fs.access(abs);
       res.writeHead(200, { 'Content-Type': MIME[path.extname(abs).toLowerCase()] || 'application/octet-stream' });
       return createReadStream(abs).pipe(res);
+    }
+    if (M === 'POST' && p === '/api/proyectos') {
+      const b = await cuerpo(req);
+      const r = await crearProyecto(BASE_PROYECTOS, b, await proyectosCfg());
+      emitir({ tipo: 'fabrica', texto: `proyecto nuevo: ${r.id}` }); emitir({ tipo: 'refrescar' });
+      despachar().catch(() => {});
+      return json(res, 200, r);
+    }
+    if ((k = p.match(/^\/api\/proyectos\/([\w-]+)\/jugar$/)) && M === 'POST') return json(res, 200, { puerto: await jugar(k[1]) });
+    if ((k = p.match(/^\/api\/proyectos\/([\w-]+)$/)) && M === 'POST') {
+      const b = await cuerpo(req);
+      await mutar(k[1], async (P) => { P.st.pausado = !!b.pausado; });
+      emitir({ tipo: 'refrescar' }); despachar().catch(() => {});
+      return json(res, 200, { pausado: !!b.pausado });
     }
     if (M === 'POST' && p === '/api/despachar') { await despachar(); return json(res, 200, { ok: true }); }
     json(res, 404, { error: 'no encontrado' });
