@@ -62,3 +62,5 @@ A mano: `node estudio/probar-juego.mjs ~/gremio/backrooms /tmp/captura.png`
 En el tablero, **+ Nuevo proyecto**: nombre, 2D o 3D y la idea. Se crea completo en `~/gremio/proyectos/<id>/` (plan, repo del juego en `juego/`, assets y estado); no hay que clonar ni editar este repo.
 Todos los proyectos comparten las maquinas y se turnan por encargo. Si una maquina esta ocupada, con mas de 25% de GPU en otra cosa o apagada, su trabajo espera y sigue solo.
 El boton **Jugar** abre el juego del proyecto en el puerto 5180 (uno a la vez).
+
+Con `"movimiento": "primera_persona"` en la mesa, la prueba tambien camina con WASD, gira y mide hacia donde se movio la camara (three.js).

@@ -90,7 +90,7 @@ const HERRAMIENTAS = [
   { type: 'function', function: { name: 'terminar', description: 'Marca el encargo como hecho. Llamalo solo cuando todo funcione.', parameters: { type: 'object', properties: { resumen: { type: 'string' } }, required: ['resumen'] } } },
 ];
 
-const H_PROBAR = { type: 'function', function: { name: 'probar_juego', description: 'Abre el juego en un navegador, pasa la intro o el menu a clics y te dice los errores de JavaScript y si se ve el juego. Usala al principio para saber que falla y despues de cada arreglo.', parameters: { type: 'object', properties: {} } } };
+const H_PROBAR = { type: 'function', function: { name: 'probar_juego', description: 'Abre el juego en un navegador, pasa la intro o el menu a clics y te dice los errores de JavaScript y si se ve el juego. En juegos de primera persona tambien camina con WASD, gira con el mouse y mide hacia donde se movio la camara. Usala al principio para saber que falla y despues de cada arreglo.', parameters: { type: 'object', properties: {} } } };
 
 async function listar(repo, rel) {
   const base = dentroDelRepo(repo, rel);

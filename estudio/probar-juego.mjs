@@ -21,7 +21,7 @@ const IGNORAR = /favicon|pointer ?lock|AudioContext|GPU stall/i;   // ruido norm
 // corre antes que el juego: cuenta cuadros, permite pausar el dibujo y copiar el canvas justo al dibujarse
 function preparar() {
   const raf = window.requestAnimationFrame.bind(window);
-  const S = window.__prueba = { cuadros: 0, ms: 0, pausa: false, espera: [], pedir: false, foto: null };
+  const S = window.__prueba = { camara: null, cuadros: 0, ms: 0, pausa: false, espera: [], pedir: false, foto: null };
   window.requestAnimationFrame = (cb) => {
     if (S.pausa) { S.espera.push(cb); return 0; }
     return raf((t) => {
@@ -36,6 +36,70 @@ function preparar() {
       }
     });
   };
+}
+
+// espia la camara real de three.js (sin depender del codigo del juego) y simula el candado del mouse
+function prepararMovimiento() {
+  const S = window.__prueba;
+  const espia = new EventTarget();
+  espia.addEventListener('observe', (ev) => {
+    const r = ev.detail;
+    if (!r?.isWebGLRenderer) return;
+    const original = r.render;
+    r.render = function (escena, cam) {
+      const x = original.apply(this, arguments);
+      if (cam?.isPerspectiveCamera) { const m = cam.matrixWorld.elements; S.camara = { x: m[12], z: m[14], fx: -m[8], fz: -m[10], n: (S.camara?.n || 0) + 1 }; }
+      return x;
+    };
+  });
+  window.__THREE_DEVTOOLS__ = espia;
+  let candado = null;
+  Object.defineProperty(document, 'pointerLockElement', { configurable: true, get: () => candado });
+  Element.prototype.requestPointerLock = function () { candado = this; setTimeout(() => document.dispatchEvent(new Event('pointerlockchange')), 0); return Promise.resolve(); };
+}
+
+// camina con cada tecla y compara el desplazamiento contra la direccion a la que mira la camara
+async function probarMovimiento(p, problemas, datos) {
+  const cam = () => p.evaluate(() => window.__prueba.camara);
+  if (!await cam()) { problemas.push('movimiento: no se encontro una PerspectiveCamera de three.js dibujando la escena'); return; }
+  const teclas = { KeyW: ['W', 1, 0, 'adelante'], KeyS: ['S', -1, 0, 'atras'], KeyA: ['A', 0, -1, 'izquierda'], KeyD: ['D', 0, 1, 'derecha'] };
+  const caminar = async (code) => {
+    const a = await cam(); let b = a;
+    await p.keyboard.down(code);
+    const t0 = Date.now();
+    while (Date.now() - t0 < 8000 && b.n - a.n < 40 && Math.hypot(b.x - a.x, b.z - a.z) < 0.35) { await dormir(30); b = await cam(); }
+    await p.keyboard.up(code);
+    const l = Math.hypot(a.fx, a.fz) || 1, fx = a.fx / l, fz = a.fz / l, dx = b.x - a.x, dz = b.z - a.z;
+    const c0 = (await cam()).n, t1 = Date.now(); while ((await cam()).n < c0 + 3 && Date.now() - t1 < 4000) await dormir(30);
+    return { ad: dx * fx + dz * fz, der: dx * -fz + dz * fx, total: Math.hypot(dx, dz) };
+  };
+  datos.movimiento = [];
+  const vuelta = async (nombre) => {
+    // en pares y repitiendo la primera: si una tecla topa con pared, la contraria hace espacio
+    const mejor = {};
+    for (const code of ['KeyW', 'KeyS', 'KeyW', 'KeyA', 'KeyD', 'KeyA']) {
+      const m = await caminar(code), [, ad, der] = teclas[code];
+      m.acierto = m.total > 0.1 ? (m.ad * ad + m.der * der) / m.total : -2;
+      if (!mejor[code] || m.acierto > mejor[code].acierto) mejor[code] = m;
+    }
+    for (const [code, m] of Object.entries(mejor)) {
+      const [letra, , , debe] = teclas[code];
+      const partes = [];
+      if (Math.abs(m.ad) > 0.1) partes.push(`${Math.abs(m.ad).toFixed(2)} m hacia ${m.ad > 0 ? 'adelante' : 'atras'}`);
+      if (Math.abs(m.der) > 0.1) partes.push(`${Math.abs(m.der).toFixed(2)} m a la ${m.der > 0 ? 'derecha' : 'izquierda'}`);
+      const real = partes.join(' y ') || 'no se movio';
+      datos.movimiento.push(`${nombre}, ${letra}: ${real}`);
+      if (m.acierto < 0.75) problemas.push(`movimiento (${nombre}): ${letra} debe ir hacia ${debe} de la camara, pero ${real}`);
+    }
+  };
+  await vuelta('mirando al frente');
+  const antes = await cam();
+  for (let i = 0; i < 20; i++) await p.evaluate(() => (document.pointerLockElement || document.querySelector('canvas')).dispatchEvent(new MouseEvent('mousemove', { bubbles: true, movementX: 30, movementY: 0 })));
+  await dormir(800);
+  const d = await cam(); const giro = Math.abs(Math.atan2(antes.fx * d.fz - antes.fz * d.fx, antes.fx * d.fx + antes.fz * d.fz)) * 180 / Math.PI;
+  datos.giro_con_mouse = `${Math.round(giro)} grados`;
+  if (giro < 10) problemas.push('movimiento: al mover el mouse (movementX) la camara no gira');
+  else await vuelta(`despues de girar ${Math.round(giro)} grados`);
 }
 
 // que hay en pantalla: canvas grande visible, imagen grande encima (intro) y texto
@@ -60,7 +124,7 @@ function mirar() {
 
 const puerto = await new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
 let vite, navegador, salidaVite = '';
-const limite = setTimeout(() => { anotar(problemas, 'la prueba no termino en 4 minutos: el juego se queda congelado (posible ciclo infinito al arrancar)'); fin(); }, 240000);
+const limite = setTimeout(() => { anotar(problemas, 'la prueba no termino en 6 minutos: el juego se queda congelado (posible ciclo infinito al arrancar)'); fin(); }, 360000);
 
 let cerrando = false;
 async function fin() {
@@ -92,6 +156,7 @@ try {
   const p = await navegador.newPage({ viewport: { width: 480, height: 270 } });
   p.setDefaultTimeout(60000);
   await p.addInitScript(preparar);
+  if (process.env.GREMIO_MOVIMIENTO === 'primera_persona') await p.addInitScript(prepararMovimiento);
   p.on('pageerror', (e) => {
     const donde = (e.stack || '').split('\n').filter((l) => /\/src\//.test(l)).slice(0, 3).join(' ').replaceAll(url, '');
     const t = `error de JavaScript: ${e.message} ${donde}`;
@@ -153,5 +218,12 @@ try {
   Object.assign(datos, px);
   if (px.contraste < 5) anotar(problemas, `la pantalla es de un solo color (promedio rgb ${px.color_promedio.join(',')}): no se ve el juego. Si es 3D y el color es el de una pared, el jugador aparece pegado a un muro o dentro de el; si no, revisa camara, luces, tamano del canvas, que se llame a render en cada cuadro y que los objetos se agreguen a la escena`);
   else if (px.brillo < 12) anotar(problemas, `la pantalla esta casi negra (brillo ${px.brillo} de 255): faltan luces o la camara esta dentro de una pared`);
+
+  // al final, para que la captura sea la vista con la que arranca el juego
+  if (process.env.GREMIO_MOVIMIENTO === 'primera_persona' && !problemas.length) {
+    await p.evaluate(() => { const S = window.__prueba; S.pausa = false; for (const cb of S.espera.splice(0)) window.requestAnimationFrame(cb); });
+    await dormir(500);
+    await probarMovimiento(p, problemas, datos);
+  }
 } catch (e) { anotar(problemas, `la prueba fallo: ${e.message}`); }
 await fin();

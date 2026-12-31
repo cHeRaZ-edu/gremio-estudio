@@ -167,6 +167,7 @@ async function despacharUnaVez() {
     for (const m of P.mesas) {
       if (P.st.pausado) break;
       const sm = estMesa(P, m);
+      if (sm.estado === 'terminada' && m.encargos.some((e) => estEnc(P, e).estado === 'pendiente')) sm.estado = 'activa';   // el plan trae encargos nuevos
       if (sm.estado !== 'activa') continue;
       if ((m.despues_de || []).some((d) => P.st.mesas[d]?.estado !== 'terminada')) continue;
       const pend = m.encargos.find((e) => ['pendiente', 'corriendo'].includes(estEnc(P, e).estado));
@@ -374,10 +375,10 @@ async function trabajoImagen(t, P, m, e, cand, destino, log) {
 }
 
 // abre el juego en un navegador y resume el resultado para el modelo
-async function probarJuego(repo, captura, exigeIntro) {
+async function probarJuego(repo, captura, exigeIntro, movimiento) {
   let d;
   try {
-    const { stdout } = await sh(process.execPath, [path.join(AQUI, 'probar-juego.mjs'), repo, captura], { timeout: 270000, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, GREMIO_EXIGE_INTRO: exigeIntro === undefined ? '' : exigeIntro ? '1' : '0', GREMIO_REPOS: Object.values(await proyectosCfg()).map((c) => c.repo).filter(Boolean).join(path.delimiter) } });
+    const { stdout } = await sh(process.execPath, [path.join(AQUI, 'probar-juego.mjs'), repo, captura], { timeout: 390000, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, GREMIO_EXIGE_INTRO: exigeIntro === undefined ? '' : exigeIntro ? '1' : '0', GREMIO_MOVIMIENTO: movimiento || '', GREMIO_REPOS: Object.values(await proyectosCfg()).map((c) => c.repo).filter(Boolean).join(path.delimiter) } });
     d = JSON.parse(stdout.trim().split('\n').pop());
   } catch (err) { d = { ok: false, problemas: [`no se pudo probar: ${(err.stderr || err.message).slice(-400)}`], avisos: [], datos: {} }; }
   const texto = [d.ok ? 'OK: el juego abre y se ve algo en pantalla.' : 'FALLA:', ...d.problemas.map((x) => `- ${x}`), ...d.avisos.map((x) => `aviso: ${x}`), `datos: ${JSON.stringify(d.datos)}`].join('\n');
@@ -395,7 +396,7 @@ async function trabajoCodigo(taller, P, m, e, log) {
   }
   // mesas con "prueba": "juego": no basta compilar, el juego debe abrir y verse
   const rutaCaptura = path.join(m.carpeta, `${e.id}-${Date.now().toString(36)}.png`);
-  const probar = m.prueba === 'juego' ? () => probarJuego(P.repo, path.join(P.raiz, rutaCaptura), e.exige_intro) : null;
+  const probar = m.prueba === 'juego' ? () => probarJuego(P.repo, path.join(P.raiz, rutaCaptura), e.exige_intro, m.movimiento) : null;
   let r = await correrEncargo({ probar, encargo, taller, repo: P.repo, raiz: P.raiz, assets: resumenAssets(P), maxPasos: e.max_pasos || m.max_pasos || 40, log, cancelado: () => false });
 
   // el modelo dice que termino: comprobarlo nosotros con npm run check (si el proyecto lo tiene)
