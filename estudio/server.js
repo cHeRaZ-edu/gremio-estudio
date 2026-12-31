@@ -533,7 +533,7 @@ async function guardarAvances(P, m, modelo, resto) {
   if ((await sh('git', ['status', '--porcelain'], op)).stdout.trim()) await sh('git', ['stash', 'push', '-u', '-m', resto], op);
 }
 
-const VER = { '3d': 'un entorno 3D minimo con piso cuadriculado y objetos de colores como referencia', '2d': 'un canvas 2D minimo con cuadricula de referencia', pantalla: 'solo esa pantalla, sin juego detras' };
+const VER = { '3d': 'un entorno 3D minimo. Si la pieza es de moverse o chocar, con piso cuadriculado y cajas de colores como referencia. Si es de como se ve algo (texturas, cuartos, luces, utileria), SOLO eso con su aspecto final: sin cajas de colores, sin alambres ni ayudas de depuracion, que tapan lo que hay que revisar', '2d': 'un canvas 2D minimo con cuadricula de referencia', pantalla: 'solo esa pantalla, sin juego detras' };
 function reglasPieza(m, e, P) {
   const id = piezaDe(e);
   const listas = m.encargos.filter((x) => x.id !== e.id && P.st.encargos[x.clave]?.estado === 'hecho').map((x) => `src/piezas/${piezaDe(x)}.js`);
