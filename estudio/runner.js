@@ -121,7 +121,9 @@ async function usarHerramienta(nombre, args, repo, raiz) {
     }
     case 'listar': return await listar(repo, args.ruta);
     case 'leer': {
-      const lineas = (await fs.readFile(dentroDelRepo(repo, args.ruta), 'utf8')).split('\n');
+      const crudo = await fs.readFile(dentroDelRepo(repo, args.ruta));
+      if (crudo.subarray(0, 8000).includes(0)) return `ERROR: ${args.ruta} es un archivo binario (${Math.round(crudo.length / 1024)} KB), no se puede leer como texto. No lo intentes con cat ni head. Para saber como se ve el juego basta probar_juego.`;
+      const lineas = crudo.toString('utf8').split('\n');
       const ini = Math.max(1, Number(args.desde) || 1), tope = Math.min(lineas.length, Number(args.hasta) || lineas.length);
       let out = '', n = ini;
       for (; n <= tope; n++) { const l = `${n}| ${lineas[n - 1].slice(0, 1000)}\n`; if (out && out.length + l.length > MAX_LECTURA) break; out += l; }
@@ -145,10 +147,31 @@ async function usarHerramienta(nombre, args, repo, raiz) {
       const err = validarComando(args.comando || '');
       if (err) return `RECHAZADO: ${err}`;
       const { code, salida } = await ejecutar(args.comando, repo);
+      if (/\u0000|\ufffd{3}/.test(salida)) return `codigo de salida ${code}\n[la salida es binaria: se omite]`;
       return `codigo de salida ${code}\n${recortar(salida)}`;
     }
     default: return `herramienta desconocida: ${nombre}`;
   }
+}
+
+// libera contexto: acorta resultados y archivos escritos hace varios pasos (el modelo puede volver a leerlos)
+export function compactar(mensajes, dejar = 8) {
+  let libres = 0;
+  for (const m of mensajes.slice(2, -dejar)) {
+    if (m.role === 'tool' && m.content.length > 700) {
+      const corto = m.content.slice(0, 250) + '\n[recortado para ahorrar contexto: vuelve a leerlo si lo necesitas]';
+      libres += m.content.length - corto.length; m.content = corto;
+    }
+    for (const ll of m.tool_calls || []) {
+      if ((ll.function?.arguments || '').length < 900) continue;
+      try {
+        const a = JSON.parse(ll.function.arguments);
+        for (const k of ['contenido', 'buscar', 'poner']) if (typeof a[k] === 'string' && a[k].length > 300) a[k] = '[recortado: ya quedo en el archivo]';
+        const corto = JSON.stringify(a); libres += ll.function.arguments.length - corto.length; ll.function.arguments = corto;
+      } catch { /* se queda igual */ }
+    }
+  }
+  return libres;
 }
 
 async function leerSiExiste(p) {
@@ -179,6 +202,15 @@ export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', 
   if (taller.apiKeyEnv && process.env[taller.apiKeyEnv]) headers.Authorization = `Bearer ${process.env[taller.apiKeyEnv]}`;
 
   const herramientas = probar ? [...HERRAMIENTAS, H_PROBAR] : HERRAMIENTAS;
+  // sin contexto o sin pasos: si el juego ya pasa la prueba, el trabajo esta hecho aunque no haya dicho "terminar"
+  const rendirse = async (motivo, pasos) => {
+    if (probar) {
+      const pr = await probar();
+      log({ tipo: 'herramienta', nombre: 'probar_juego', resumen: `ultima revision: ${pr.ok ? 'si funciona' : 'todavia falla'}`, salida: pr.texto.slice(0, 600) });
+      if (pr.ok) return { ok: true, resumen: `funciona (se detuvo por: ${motivo})`, pasos, tokens };
+    }
+    return { ok: false, motivo, pasos, tokens };
+  };
   let tokens = 0;
   for (let paso = 1; paso <= maxPasos; paso++) {
     if (cancelado()) return { ok: false, motivo: 'cancelado', pasos: paso - 1, tokens };
@@ -224,7 +256,7 @@ export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', 
         const pr = await probar();
         log({ tipo: 'herramienta', nombre: 'probar_juego', resumen: pr.ok ? 'el juego abre y se ve' : 'el juego todavia falla', salida: pr.texto.slice(0, 600) });
         if (nombre === 'probar_juego' || !pr.ok) {      // terminar no cuenta mientras el juego no abra
-          mensajes.push({ role: 'tool', tool_call_id: ll.id, content: (nombre === 'terminar' ? 'NO ACEPTADO, el juego todavia falla. Corrigelo y vuelve a intentar.\n' : '') + recortar(pr.texto) });
+          mensajes.push({ role: 'tool', tool_call_id: ll.id, content: (pr.ok ? 'YA FUNCIONA. No sigas revisando: corre npm run check si no lo has hecho y llama a terminar.\n' : '') + (nombre === 'terminar' ? 'NO ACEPTADO, el juego todavia falla. Corrigelo y vuelve a intentar.\n' : '') + recortar(pr.texto) });
           continue;
         }
       }
@@ -240,12 +272,16 @@ export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', 
       mensajes.push({ role: 'tool', tool_call_id: ll.id, content: resultado });
     }
 
+    if (tokens > presupuesto * 0.7) {
+      const libres = Math.round(compactar(mensajes) / 3.5);
+      if (libres > 200) { log({ tipo: 'modelo', texto: `contexto en ${tokens}: se recorta lo viejo (~${libres} tokens menos)` }); tokens -= libres; }
+    }
     if (tokens > presupuesto) {
       log({ tipo: 'error', texto: `contexto en ${tokens} de ${taller.ctx}: se detiene antes de reventar` });
-      return { ok: false, motivo: 'contexto agotado', pasos: paso, tokens };
+      return rendirse('contexto agotado', paso);
     }
   }
-  return { ok: false, motivo: `sin terminar en ${maxPasos} pasos`, pasos: maxPasos, tokens };
+  return rendirse(`sin terminar en ${maxPasos} pasos`, maxPasos);
 }
 
 

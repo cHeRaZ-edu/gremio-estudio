@@ -441,20 +441,51 @@ async function trabajoCodigo(taller, P, m, e, log) {
     }
     return probarJuego(P.repo, path.join(P.raiz, rutaCaptura), { exigeIntro: e.exige_intro, movimiento: e.movimiento ?? m.movimiento, ruta: rutaPieza(m, e), escena: e.escena });
   };
-  let r = await correrEncargo({ probar, encargo, taller, repo: P.repo, raiz: P.raiz, assets: resumenAssets(P), maxPasos: e.max_pasos || m.max_pasos || 40, log, cancelado: () => false });
-
-  // el modelo dice que termino: comprobarlo nosotros con npm run check (si el proyecto lo tiene)
-  if (r.ok) {
+  const revisarCheck = async () => {
     const pkg = await leerJSON(path.join(P.repo, 'package.json'), {});
-    if (pkg.scripts?.check) {
-      log({ tipo: 'modelo', texto: 'verificando con npm run check...' });
-      try { await sh('bash', ['-lc', 'npm run check'], { cwd: P.repo, timeout: 300000, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, CI: '1', NO_COLOR: '1' } }); log({ tipo: 'modelo', texto: 'npm run check paso' }); }
-      catch (err) {
-        const salida = ((err.stdout || '') + (err.stderr || '')).trim().split('\n').slice(-6).join(' | ').slice(0, 300);
-        r = { ok: false, motivo: `dijo que termino pero npm run check fallo: ${salida}` };
-        log({ tipo: 'error', texto: r.motivo });
+    if (!pkg.scripts?.check) return null;
+    log({ tipo: 'modelo', texto: 'verificando con npm run check...' });
+    try { await sh('bash', ['-lc', 'npm run check'], { cwd: P.repo, timeout: 300000, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, CI: '1', NO_COLOR: '1' } }); log({ tipo: 'modelo', texto: 'npm run check paso' }); return null; }
+    catch (err) { return ((err.stdout || '') + (err.stderr || '')).trim().split('\n').slice(-6).join(' | ').slice(0, 300) || 'error'; }
+  };
+  // si un intento anterior de esta pieza fallo, seguir desde ahi en vez de empezar de cero
+  const marca = `gremio: fallo ${m.id}/${e.id} con `;
+  const guardados = async () => (await sh('git', ['stash', 'list', '--format=%gd%x09%gs'], { cwd: P.repo })).stdout.split('\n').filter((l) => l.includes(marca)).map((l) => l.split('\t')[0]);
+  let r = null;
+  if (esGit && m.modo === 'piezas') {
+    // se prueban del mas nuevo al mas viejo; lo aplicado se puede quitar porque sigue guardado en el stash
+    const suyos = [`piezas/${pieza}`, `src/piezas/${pieza}`, `src/piezas/${pieza}.js`];
+    const poner = async (g) => {
+      await sh('git', ['reset', '--hard', '-q'], { cwd: P.repo });
+      await sh('git', ['clean', '-fdq', '--', ...suyos], { cwd: P.repo });
+      await sh('git', ['stash', 'apply', g], { cwd: P.repo });
+    };
+    const lista = (await guardados()).slice(0, 3);
+    let primera = null;
+    try {
+      for (const g of lista) {
+        await poner(g);
+        log({ tipo: 'modelo', texto: 'se recupero el avance de un intento anterior; probandolo...' });
+        const pr = await probar();
+        log({ tipo: 'herramienta', nombre: 'probar_juego', resumen: pr.ok ? 'el avance ya funciona' : 'el avance todavia falla', salida: pr.texto.slice(0, 600) });
+        primera ||= pr;
+        if (e.notas?.length) break;
+        if (pr.ok && !(await revisarCheck())) { r = { ok: true, resumen: 'un intento anterior ya funcionaba: se rescato' }; break; }
       }
+      if (!r && lista.length) {
+        if (lista.length > 1 && !e.notas?.length) await poner(lista[0]);
+        encargo.detalle += `\n\n## Ya hay avance\nOtro intento dejo archivos de esta pieza en el repo. Leelos y sigue desde ahi. La prueba dice:\n${primera.texto.slice(0, 1500)}`;
+      }
+    } catch (err) {
+      await sh('git', ['reset', '--hard', '-q'], { cwd: P.repo }).catch(() => {});
+      log({ tipo: 'error', texto: `no se pudo recuperar el avance: ${(err.stderr || err.message).slice(0, 200)}` });
     }
+  }
+  if (!r) {
+    r = await correrEncargo({ probar, encargo, taller, repo: P.repo, raiz: P.raiz, assets: resumenAssets(P), maxPasos: e.max_pasos || m.max_pasos || 40, log, cancelado: () => false });
+    // el modelo dice que termino: comprobarlo nosotros
+    const malo = r.ok && await revisarCheck();
+    if (malo) { r = { ok: false, motivo: `dijo que termino pero npm run check fallo: ${malo}` }; log({ tipo: 'error', texto: r.motivo }); }
   }
   if (r.ok && probar) {
     r.archivos = [rutaCaptura];
@@ -475,6 +506,7 @@ async function trabajoCodigo(taller, P, m, e, log) {
       const a = ['-c', `user.name=${taller.modelo}`, '-c', `user.email=${taller.modelo.replace(/[^\w.-]/g, '_')}@gremio.local`];
       await sh('git', [...a, 'commit', '-m', `[${m.id}] ${e.titulo}`], { cwd: P.repo });
       r.commit = (await sh('git', ['rev-parse', '--short', 'HEAD'], { cwd: P.repo })).stdout.trim();
+      for (const g of (await guardados()).reverse()) await sh('git', ['stash', 'drop', g], { cwd: P.repo }).catch(() => {});   // sus intentos fallidos ya no hacen falta
       log({ tipo: 'commit', texto: `commit ${r.commit} firmado por ${taller.modelo}` });
     } catch (err) { log({ tipo: 'error', texto: `commit: ${(err.stderr || err.message).slice(0, 200)}` }); }
   }
