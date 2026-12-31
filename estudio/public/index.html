@@ -58,7 +58,7 @@
 <body>
 <header>
   <h1>Gremio</h1><span class="sub">mesas de trabajo · tú y yo hacemos el plan, el despachador reparte el cómputo</span>
-  <div class="interruptor"><span id="estadoFabrica" class="tenue"></span><button id="btnNuevo">+ Nuevo proyecto</button><button id="btnFabrica">…</button></div>
+  <div class="interruptor"><span id="estadoFabrica" class="tenue"></span><button id="btnLab" title="Pruebas automáticas de modelos en todas las máquinas">…</button><button id="btnNuevo">+ Nuevo proyecto</button><button id="btnFabrica">…</button></div>
 </header>
 <main>
   <div class="maquinas" id="maquinas"></div>
@@ -92,6 +92,7 @@ async function refrescar() {
   const b = $('#btnFabrica');
   b.textContent = V.fabrica ? '■ Apagar fábrica' : '▶ Encender fábrica';
   b.className = V.fabrica ? 'on' : 'off';
+  if (!$('#btnLab').disabled) { $('#btnLab').textContent = V.labApagado ? '🧪 Lab apagado' : '🧪 Lab encendido'; $('#btnLab').className = V.labApagado ? 'off' : 'on'; }
   $('#estadoFabrica').textContent = V.fabrica ? `trabajando sola · revisa cada ${V.tick}s` : 'apagada';
   $('#maquinas').innerHTML = V.talleres.map((t) => `
     <div class="maquina">
@@ -224,6 +225,10 @@ document.addEventListener('click', async (ev) => {
   const b = ev.target.closest('button'); if (!b) return;
   try {
     if (b.id === 'btnFabrica') { await api('/api/fabrica', { method: 'POST', body: JSON.stringify({ encendida: !V.fabrica }) }); await refrescar(); }
+    else if (b.id === 'btnLab') {
+      b.disabled = true; b.textContent = V.labApagado ? 'Encendiendo…' : 'Apagando…';
+      try { await api('/api/lab', { method: 'POST', body: JSON.stringify({ encendido: V.labApagado }) }); } finally { b.disabled = false; await refrescar(); }
+    }
     else if (b.id === 'btnNuevo') { $('#errNuevo').textContent = ''; $('#dlgNuevo').showModal(); }
     else if (b.id === 'cancelarNuevo') { $('#dlgNuevo').close(); }
     else if (b.dataset.jugar) {

@@ -68,3 +68,7 @@ Con `"movimiento": "primera_persona"` en la mesa, la prueba tambien camina con W
 ## Piezas
 
 Una mesa con `"modo": "piezas"` no toca el juego: cada encargo hace `src/piezas/<x>.js` (logica) y `piezas/<x>/` (su prueba sola, en 3D, 2D o pantalla). Al pasar la prueba automatica queda **por aprobar**: en el tablero se abre con **Probar** y se aprueba o se regresa con una nota, que le llega al modelo. Lo que depende de esa pieza (`despues_de`) espera. La mesa `union` arma el juego al final con las piezas aprobadas, sin poder cambiarlas.
+
+## Interruptor del lab
+
+**🧪 Lab** apaga lab-modelos en todas las maquinas: detiene la prueba en curso y congela su vuelta automatica (`~/lab/.ultimo_ciclo` en el año 2100). El panel `:8090` sigue vivo porque de ahi salen las calificaciones. Sigue apagado aunque reinicies; si una maquina estaba apagada, se le aplica al volver.

@@ -151,10 +151,56 @@ const enUsoAjeno = (t, L) => !ocupados.has(t.id) && L.enLinea && Number(L.gpu?.u
 
 const llaveCand = (c) => `${c.taller}|${c.modelo}`;
 
+// ---------------- interruptor de lab-modelos ----------------
+// Apagado: se detiene lo que este probando y su vuelta automatica no vuelve a tocar (ciclo.sh compara contra .ultimo_ciclo).
+// El panel del lab sigue vivo: de ahi salen las calificaciones y el uso de GPU. No necesita permisos nuevos en las maquinas.
+const NUNCA = 4102444800;      // 1 ene 2100
+const labAplicado = new Map(); // tallerId -> cuando se le mando el apagado
+async function apagarLab(t) {
+  const d = t.lab_dir || '~/lab';
+  labAplicado.set(t.id, Date.now());
+  try {
+    await remoto(t, `echo ${NUNCA} > ${d}/.ultimo_ciclo && sudo -n systemctl stop lab-modelos && sudo -n systemctl stop lab-generativos`, 120000);
+    return null;
+  } catch (err) { labAplicado.set(t.id, Date.now()); return `${t.id}: ${(err.stderr || err.message).trim().split('\n').pop().slice(0, 200)}`; }
+  finally { cacheLab.delete(t.id); }
+}
+async function prenderLab(t) {
+  try { await remoto(t, `date +%s > ${t.lab_dir || '~/lab'}/.ultimo_ciclo`, 20000); return null; }
+  catch (err) { return `${t.id}: ${(err.stderr || err.message).trim().split('\n').pop().slice(0, 200)}`; }
+}
+// mientras este apagado: aplicarlo a la maquina que vuelva a prenderse y detener el lab si algo lo arranco
+let sosteniendo = false;
+async function sostenerLab() {
+  if (sosteniendo) return;
+  sosteniendo = true;
+  try {
+    const est = await estudio();
+    if (!est.labApagado) {      // se encendio con una maquina apagada: quitarle el congelado cuando vuelva
+      for (const id of est.labPorPrender || []) {
+        const t = (await talleresCfg()).find((x) => x.id === id);
+        if (t && (!(await infoLab(t)).enLinea || await prenderLab(t))) continue;
+        const e2 = await estudio(); e2.labPorPrender = (e2.labPorPrender || []).filter((x) => x !== id); await guardarEstudio(e2);
+      }
+      return;
+    }
+    for (const t of await talleresCfg()) {
+      const L = await infoLab(t);
+      if (!L.enLinea) { labAplicado.delete(t.id); continue; }
+      const ult = labAplicado.get(t.id);
+      if (ult && (!L.labCorriendo || Date.now() - ult < 60000)) continue;
+      const mal = await apagarLab(t);
+      emitir({ tipo: mal ? 'error' : 'taller', taller: t.id, texto: mal ? `no pude apagar el lab · ${mal}` : 'lab-modelos apagado' });
+      emitir({ tipo: 'refrescar' });
+    }
+  } finally { sosteniendo = false; }
+}
+
 let despachando = false;
 let preparado = false;          // hasta que recuperar() deje las maquinas sueltas no se reparte nada
 async function despachar() {
   if (despachando || !preparado) return;
+  await sostenerLab().catch((err) => console.error('lab:', err.message));
   despachando = true;
   try { await despacharUnaVez(); } finally { despachando = false; }
 }
@@ -684,7 +730,7 @@ async function vista() {
     }
     proyectos.push({ id: pid, nombre: P.plan.nombre || pid, pausado: !!P.st.pausado, repo: P.repo, mesas });
   }
-  return { fabrica: est.fabrica, talleres, proyectos, tick: TICK_S };
+  return { fabrica: est.fabrica, labApagado: !!est.labApagado, talleres, proyectos, tick: TICK_S };
 }
 
 async function detalleMesa(pid, mid) {
@@ -801,6 +847,20 @@ http.createServer(async (req, res) => {
       await fs.access(abs);
       res.writeHead(200, { 'Content-Type': MIME[path.extname(abs).toLowerCase()] || 'application/octet-stream' });
       return createReadStream(abs).pipe(res);
+    }
+    if (M === 'POST' && p === '/api/lab') {
+      const b = await cuerpo(req); const est = await estudio();
+      const ts = await talleresCfg();
+      const fuera = (await Promise.all(ts.map(async (t) => ((await infoLab(t, true)).enLinea ? null : t.id)))).filter(Boolean);
+      est.labApagado = !b.encendido; est.labPorPrender = b.encendido ? fuera : []; await guardarEstudio(est);
+      const errores = (await Promise.all(ts.map(async (t) => {
+        if (fuera.includes(t.id)) { labAplicado.delete(t.id); return null; }   // apagada: sostenerLab lo aplica cuando vuelva
+        return b.encendido ? prenderLab(t) : apagarLab(t);
+      }))).filter(Boolean);
+      if (b.encendido) labAplicado.clear();
+      emitir({ tipo: 'fabrica', texto: b.encendido ? 'lab-modelos encendido: vuelve a su horario' : 'lab-modelos apagado' }); emitir({ tipo: 'refrescar' });
+      despachar().catch(() => {});
+      return errores.length ? json(res, 500, { error: errores.join(' · ') }) : json(res, 200, { labApagado: est.labApagado });
     }
     if (M === 'POST' && p === '/api/proyectos') {
       const b = await cuerpo(req);
