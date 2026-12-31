@@ -16,6 +16,7 @@ const MIRA_INTRO = !!process.env.GREMIO_EXIGE_INTRO;   // vacio: el juego no tie
 const RUTA = (process.env.GREMIO_RUTA || '/').replace(/^\//, '');   // vacio: el juego; piezas/x/: una pieza aislada
 const PANTALLA = process.env.GREMIO_ESCENA === 'pantalla';           // intro, menu...: no lleva canvas a fuerza
 const MAX_INTRO_MS = Number(process.env.GREMIO_MAX_INTRO_MS || 75000);
+const leyendo = [];
 const problemas = [], avisos = [], datos = {};
 const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
 const anotar = (lista, t) => { const s = String(t).slice(0, 700); if (lista.length < 8 && !lista.includes(s)) lista.push(s); };
@@ -174,8 +175,19 @@ try {
   if (RUTA) p.on('request', (r) => { if (/^\/src\/(main|app)\.js$/.test(new URL(r.url()).pathname)) anotar(problemas, 'la pieza carga src/main.js o src/app.js (el juego completo): debe funcionar sola'); });
   p.on('response', (r) => {
     // vite contesta index.html (200) cuando un archivo no existe: hay que delatarlo
-    if (/\.(md|txt|json|png|jpe?g|webp)$/i.test(new URL(r.url()).pathname) && /text\/html/.test(r.headers()['content-type'] || '')) anotar(!EXIGE_INTRO && /intro/.test(r.url()) ? avisos : problemas, `el archivo ${new URL(r.url()).pathname} NO existe (vite devolvio index.html en su lugar)`); if (r.status() >= 400 && !IGNORAR.test(r.url())) anotar(problemas, `HTTP ${r.status()}: ${r.url().replace(url, '/')}`); });
+    if (/\.(md|txt|json|png|jpe?g|webp)$/i.test(new URL(r.url()).pathname) && /text\/html/.test(r.headers()['content-type'] || '')) anotar(!EXIGE_INTRO && /intro/.test(r.url()) ? avisos : problemas, `el archivo ${new URL(r.url()).pathname} NO existe (vite devolvio index.html en su lugar)`);
+    if (r.status() < 400 || IGNORAR.test(r.url())) return;
+    // vite explica el motivo en el cuerpo del 500 (import que no existe, error de sintaxis...): eso es lo que sirve
+    const donde = r.url().replace(url, '/');
+    leyendo.push(Promise.race([fetch(r.url()).then((x) => x.text()), dormir(5000).then(() => '')]).catch(() => '').then((t) => {
+      let motivo = (t.match(/"message"\s*:\s*("(?:[^"\\]|\\.)*")/) || [])[1];
+      try { motivo = motivo && JSON.parse(motivo); } catch { /* tal cual */ }
+      motivo = (motivo || (/<html/i.test(t) ? '' : t)).replaceAll(repo + '/', '').replace(/\x1b\[[0-9;]*m/g, '').split('\n').slice(0, 6).join(' ').slice(0, 450);
+      anotar(problemas, `${donde} no carga (HTTP ${r.status()})${motivo ? `: ${motivo}` : ''}`);
+    }));
+  });
 
+  datos.se_abrio = `/${RUTA}`;
   await p.goto(url + RUTA, { waitUntil: 'load' });
   const inicio = Date.now();
   const linea = [];
@@ -197,6 +209,7 @@ try {
   }
   if (!PANTALLA && !v.imagen) { await p.mouse.click(240, 135); await dormir(4000); v = await ver(); }
   datos.que_se_vio = linea;
+  await Promise.all(leyendo);
   Object.assign(datos, { canvas_visible: v.canvas, intro_encima: v.imagen, texto_en_pantalla: v.texto, window_game: v.game });
   if (!PANTALLA && !v.canvas) anotar(problemas, 'despues de la intro no hay ningun <canvas> visible: el juego 3D no arranco');
   if (!PANTALLA && v.imagen) anotar(problemas, 'la intro (o una imagen grande) sigue tapando la pantalla: nunca se quita para dejar ver el juego');

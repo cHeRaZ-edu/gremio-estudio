@@ -211,6 +211,25 @@ export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', 
     }
     return { ok: false, motivo, pasos, tokens };
   };
+  // dar vueltas: misma falla 3 veces o 2 respuestas cortadas -> conversacion nueva. El avance vive en los archivos, no en el chat
+  const MAX_FRESCOS = 3;
+  let frescos = 0, iguales = 0, cortes = 0, ultimaFalla = '', ultimaPrueba = '', sinPensar = false;
+  const hechos = [];
+  const empezarFresco = (motivo) => {
+    if (frescos >= MAX_FRESCOS) return false;
+    frescos++; iguales = 0; cortes = 0; tokens = 0;
+    mensajes.length = 1;
+    mensajes.push({ role: 'user', content: [
+      `Encargo ${encargo.id}: ${encargo.titulo}\n\n${encargo.detalle}`,
+      '## Vas a medio camino',
+      'Tus archivos siguen en el repo. Esta es una conversacion nueva porque la anterior estaba dando vueltas o se lleno: no repitas lo mismo, mira el problema desde otro lado.',
+      hechos.length ? `Lo ultimo que hiciste: ${hechos.slice(-12).join('; ')}` : '',
+      ultimaPrueba ? `La ultima prueba dijo:\n${ultimaPrueba}` : '',
+      'Lee los archivos que toca la falla, haz UN cambio y usa probar_juego.',
+    ].filter(Boolean).join('\n\n') });
+    log({ tipo: 'modelo', texto: `conversacion nueva ${frescos}/${MAX_FRESCOS} (${motivo}); los archivos se conservan` });
+    return true;
+  };
   let tokens = 0;
   for (let paso = 1; paso <= maxPasos; paso++) {
     if (cancelado()) return { ok: false, motivo: 'cancelado', pasos: paso - 1, tokens };
@@ -220,17 +239,20 @@ export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', 
     try {
       const espera = (taller.timeoutMin || 30) * 60000;
       resp = await postJSON(`${taller.url}/chat/completions`, headers,
-        { model: taller.modelo, messages: mensajes, tools: herramientas, tool_choice: 'auto', temperature: 0.3, max_tokens: MAX_RESPUESTA }, espera);
+        { model: taller.modelo, messages: mensajes, tools: herramientas, tool_choice: 'auto', temperature: 0.3, max_tokens: MAX_RESPUESTA, ...(sinPensar ? { chat_template_kwargs: { enable_thinking: false } } : {}) }, espera);
     } catch (e) {
       log({ tipo: 'error', texto: `fallo al llamar al modelo: ${e.message}` });
       return { ok: false, motivo: e.message, pasos: paso, tokens };
     }
 
+    sinPensar = false;
     tokens = resp.usage?.prompt_tokens ?? tokens;
     log({ tipo: 'contexto', tokens, presupuesto, ctx: taller.ctx });
     const msg = resp.choices?.[0]?.message || {};
     if (resp.choices?.[0]?.finish_reason === 'length') {
       log({ tipo: 'error', texto: `el modelo se extendio mas de ${MAX_RESPUESTA} tokens en un paso: se corta y sigue` });
+      sinPensar = true;      // el siguiente paso contesta directo, sin razonamiento largo
+      if (++cortes >= 2 && empezarFresco('dos respuestas cortadas')) continue;
       mensajes.push({ role: 'assistant', content: (msg.content || '').slice(0, 1000) || '(respuesta cortada)' });
       mensajes.push({ role: 'user', content: 'Tu respuesta fue demasiado larga y se corto. Deja de analizar: haz UNA accion concreta y chica con una herramienta.' });
       continue;
@@ -244,6 +266,7 @@ export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', 
       continue;
     }
 
+    let reiniciar = '';
     for (const ll of llamadas) {
       const nombre = ll.function?.name;
       let args = {};
@@ -255,6 +278,11 @@ export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', 
       if (probar && (nombre === 'probar_juego' || nombre === 'terminar')) {
         const pr = await probar();
         log({ tipo: 'herramienta', nombre: 'probar_juego', resumen: pr.ok ? 'el juego abre y se ve' : 'el juego todavia falla', salida: pr.texto.slice(0, 600) });
+        const falla = pr.ok ? '' : (pr.problemas || []).join('|').replace(/[\d.]+/g, '#');
+        iguales = falla && falla === ultimaFalla ? iguales + 1 : falla ? 1 : 0;
+        if (falla !== ultimaFalla) cortes = 0;
+        ultimaFalla = falla; ultimaPrueba = pr.texto.slice(0, 1800);
+        if (iguales >= 3) reiniciar = 'la misma falla 3 veces';
         if (nombre === 'probar_juego' || !pr.ok) {      // terminar no cuenta mientras el juego no abra
           mensajes.push({ role: 'tool', tool_call_id: ll.id, content: (pr.ok ? 'YA FUNCIONA. No sigas revisando: corre npm run check si no lo has hecho y llama a terminar.\n' : '') + (nombre === 'terminar' ? 'NO ACEPTADO, el juego todavia falla. Corrigelo y vuelve a intentar.\n' : '') + recortar(pr.texto) });
           continue;
@@ -268,14 +296,17 @@ export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', 
       let resultado;
       try { resultado = await usarHerramienta(nombre, args, repo, raiz); } catch (e) { resultado = `ERROR: ${e.message}`; }
       const etiqueta = nombre === 'ejecutar' ? args.comando : nombre === 'traer' ? `${args.origen} -> ${args.destino}` : (args.ruta || '.');
+      hechos.push(`${nombre} ${String(etiqueta).slice(0, 80)}`);
       log({ tipo: 'herramienta', nombre, resumen: etiqueta, salida: resultado.slice(0, 600) });
       mensajes.push({ role: 'tool', tool_call_id: ll.id, content: resultado });
     }
 
+    if (reiniciar && empezarFresco(reiniciar)) continue;
     if (tokens > presupuesto * 0.7) {
       const libres = Math.round(compactar(mensajes) / 3.5);
       if (libres > 200) { log({ tipo: 'modelo', texto: `contexto en ${tokens}: se recorta lo viejo (~${libres} tokens menos)` }); tokens -= libres; }
     }
+    if (tokens > presupuesto && empezarFresco('se lleno el contexto')) continue;
     if (tokens > presupuesto) {
       log({ tipo: 'error', texto: `contexto en ${tokens} de ${taller.ctx}: se detiene antes de reventar` });
       return rendirse('contexto agotado', paso);

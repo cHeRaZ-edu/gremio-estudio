@@ -452,6 +452,19 @@ async function archivosAjenos(repo, m, pieza) {
   return tocados.filter((r) => /^(src\/)?piezas\//.test(r));
 }
 
+// guarda en el stash el avance de cada pieza por separado (solo sus archivos) y lo demas aparte
+async function guardarAvances(P, m, modelo, resto) {
+  const op = { cwd: P.repo };
+  const { stdout } = await sh('git', ['status', '--porcelain', '-uall', '-z', '--no-renames'], op);
+  const tocados = stdout.split('\0').filter(Boolean).map((l) => l.slice(3));
+  if (m.modo === 'piezas') for (const x of m.encargos) {
+    const id = piezaDe(x);
+    const suyos = tocados.filter((r) => r.startsWith(`piezas/${id}/`) || r === `src/piezas/${id}.js` || r.startsWith(`src/piezas/${id}/`));
+    if (suyos.length) await sh('git', ['stash', 'push', '-u', '-m', `gremio: fallo ${m.id}/${x.id} con ${modelo}`, '--', ...suyos], op);
+  }
+  if ((await sh('git', ['status', '--porcelain'], op)).stdout.trim()) await sh('git', ['stash', 'push', '-u', '-m', resto], op);
+}
+
 const VER = { '3d': 'un entorno 3D minimo con piso cuadriculado y objetos de colores como referencia', '2d': 'un canvas 2D minimo con cuadricula de referencia', pantalla: 'solo esa pantalla, sin juego detras' };
 function reglasPieza(m, e, P) {
   const id = piezaDe(e);
@@ -464,7 +477,8 @@ function reglasPieza(m, e, P) {
     '- En una esquina pon un texto chico: que se prueba, que teclas usar y los valores en vivo que sirvan para saber si esta bien.',
     `- Solo puedes tocar esos archivos y public/. No importes ni cambies src/main.js. Puedes leer el codigo que ya existe para reusar ideas.`,
     listas.length ? `- Piezas ya aprobadas que puedes importar pero NO cambiar: ${listas.join(', ')}` : '',
-    '- probar_juego abre solo tu pieza.',
+    `- Rutas exactas: desde piezas/${id}/main.js importa con '../../src/piezas/${id}.js' (dos niveles arriba). Lo que esta en public/ se pide desde la raiz y sin "public": '/textures/x.png'.`,
+    `- probar_juego abre directamente /piezas/${id}/, no el juego. No hace falta vite.config.js ni cambiar el index.html de la raiz.`,
   ].filter(Boolean).join('\n');
 }
 
@@ -477,7 +491,7 @@ async function trabajoCodigo(taller, P, m, e, log, soloRescate = false) {
   const esGit = existsSync(path.join(P.repo, '.git'));
   // partir siempre de un repo limpio: lo que haya quedado suelto se guarda aparte
   if (esGit && (await sh('git', ['status', '--porcelain'], { cwd: P.repo })).stdout.trim()) {
-    await sh('git', ['stash', 'push', '-u', '-m', `gremio: restos antes de ${m.id}/${e.id}`], { cwd: P.repo }).catch(() => {});
+    await guardarAvances(P, m, 'un intento interrumpido', `gremio: restos antes de ${m.id}/${e.id}`).catch((err) => log({ tipo: 'error', texto: `stash: ${err.message.slice(0, 200)}` }));
     log({ tipo: 'modelo', texto: 'habia cambios sueltos en el repo: guardados en git stash' });
   }
   // mesas con "prueba": "juego": no basta compilar, el juego debe abrir y verse
@@ -548,7 +562,7 @@ async function trabajoCodigo(taller, P, m, e, log, soloRescate = false) {
   }
   // si fallo, sus cambios no deben colarse en el commit de otro encargo
   if (!r.ok && esGit && (await sh('git', ['status', '--porcelain'], { cwd: P.repo })).stdout.trim()) {
-    await sh('git', ['stash', 'push', '-u', '-m', `gremio: fallo ${m.id}/${e.id} con ${taller.modelo}`], { cwd: P.repo }).catch(() => {});
+    await guardarAvances(P, m, taller.modelo, m.modo === 'piezas' ? `gremio: restos de ${m.id}/${e.id}` : `gremio: fallo ${m.id}/${e.id} con ${taller.modelo}`).catch((err) => log({ tipo: 'error', texto: `stash: ${err.message.slice(0, 200)}` }));
     log({ tipo: 'modelo', texto: 'cambios del intento fallido guardados en git stash (el repo queda limpio)' });
   }
   if (r.ok && esGit) {
