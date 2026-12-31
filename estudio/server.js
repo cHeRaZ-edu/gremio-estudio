@@ -45,7 +45,10 @@ async function proyecto(pid) {
     ...m,
     tipo: m.tipo || 'texto',
     carpeta: m.carpeta || m.id,
-    encargos: [...(m.encargos || []), ...((st.extras || {})[m.id] || [])].map((e) => ({ ...e, clave: `${m.id}/${e.id}` })),
+    encargos: [...(m.encargos || []), ...((st.extras || {})[m.id] || [])].map((e) => {
+      const clave = `${m.id}/${e.id}`, orden = st.encargos?.[clave]?.despues_de;      // el orden que Edu cambio en el tablero manda
+      return { ...e, clave, ...(orden ? { despues_de: orden } : {}) };
+    }),
   }));
   return { pid, cfg, raiz, repo: cfg.repo ? path.resolve(cfg.repo) : null, plan, mesas, st, arch, guardar: () => escribirJSON(arch, st) };
 }
@@ -819,6 +822,25 @@ http.createServer(async (req, res) => {
         if (se && se.estado !== 'corriendo') { se.estado = 'pendiente'; se.intentos = []; }
         const m = P.mesas.find((x) => x.id === k[2]); const sm = m && estMesa(P, m);
         if (sm && sm.estado === 'terminada') sm.estado = 'activa';
+      });
+      emitir({ tipo: 'refrescar' }); despachar().catch(() => {});
+      return json(res, 200, { ok: true });
+    }
+    if ((k = p.match(/^\/api\/encargos\/([\w-]+)\/([\w-]+)\/([\w-]+)\/espera$/)) && M === 'POST') {
+      const b = await cuerpo(req);
+      await mutar(k[1], async (P) => {
+        const m = P.mesas.find((x) => x.id === k[2]); const e = m?.encargos.find((x) => x.id === k[3]);
+        if (!e || estEnc(P, e).estado !== 'pendiente') throw new Error('solo se cambia el orden de un encargo pendiente');
+        const a = [...new Set(b.a || [])].filter((id) => id !== e.id && m.encargos.some((x) => x.id === id));
+        const orden = new Map(m.encargos.map((x) => [x.id, x === e ? a : [...depsEnc(m, x)]]));
+        // si el otro solo esperaba a este por haberse agregado despues, deja de esperarlo: asi se invierte el orden
+        for (const id of a) {
+          const x = m.encargos.find((y) => y.id === id);
+          if (orden.get(id).includes(e.id) && !x.despues_de) { orden.set(id, orden.get(id).filter((y) => y !== e.id)); estEnc(P, x).despues_de = orden.get(id); }
+        }
+        const llega = (id, vistos = new Set()) => (orden.get(id) || []).some((d) => d === e.id || (!vistos.has(d) && llega(d, vistos.add(d))));
+        if (a.some((id) => llega(id))) throw new Error('asi se esperarian uno al otro y nunca empezarian');
+        estEnc(P, e).despues_de = a;
       });
       emitir({ tipo: 'refrescar' }); despachar().catch(() => {});
       return json(res, 200, { ok: true });

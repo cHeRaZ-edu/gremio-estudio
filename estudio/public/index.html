@@ -107,7 +107,7 @@ async function refrescar() {
     <h2 style="margin:14px 0 10px;font-size:15px">${esc(p.nombre)} ${p.error ? `<span class="motivo">${esc(p.error)}</span>` : `<button class="peq" data-jugar="${esc(p.id)}">🎮 Jugar</button> <button class="peq" data-pproy="${esc(p.id)}">${p.pausado ? '▶ Continuar proyecto' : '⏸ Pausar proyecto'}</button>${p.pausado ? ' <span class="chip">en pausa</span>' : ''}`}</h2>
     <div class="grid">${p.mesas.map((m) => tarjeta(p.id, m)).join('')}</div>`).join('');
   // no redibujar el panel si se esta escribiendo un encargo: se perderia el texto
-  const escribiendo = [...document.querySelectorAll('#nuevoEnc input[type=text], #detalle textarea')].some((x) => x.value || x === document.activeElement);
+  const escribiendo = [...document.querySelectorAll('#nuevoEnc input[type=text], #detalle textarea')].some((x) => x.value || x === document.activeElement) || !!document.querySelector('#detalle details.espera[open]');
   if (abierta && !escribiendo) cargarDetalle(abierta.pid, abierta.mid, false);
 }
 
@@ -169,6 +169,9 @@ async function cargarDetalle(pid, mid, conLog = true) {
           ${!['corriendo', 'pendiente', 'por_aprobar'].includes(e.estado) ? `<button class="peq" data-rehacer="${esc(e.id)}">Rehacer</button>` : ''}</div>
           <div class="tenue">${esc(e.detalle).slice(0, 260)}</div>
           ${e.estado === 'pendiente' && e.espera?.length ? `<div class="tenue">espera a que apruebes: ${esc(e.espera.map((x) => d.encargos.find((y) => y.id === x)?.titulo || x).join(', '))}</div>` : ''}
+          ${d.modo === 'piezas' && e.estado === 'pendiente' ? `<details class="espera"><summary class="tenue">Cambiar a quién espera</summary>
+            ${d.encargos.filter((x) => x.id !== e.id && x.estado !== 'hecho').map((x) => `<label style="display:block;margin:4px 0"><input type="checkbox" value="${esc(x.id)}" ${e.espera?.includes(x.id) ? 'checked' : ''}> ${esc(x.titulo)}</label>`).join('') || '<div class="tenue">No hay otras piezas sin aprobar.</div>'}
+            <button class="peq" data-espera="${esc(e.id)}">Guardar orden</button></details>` : ''}
           ${(e.notas || []).map((n) => `<div class="tenue">↩ ${esc(n)}</div>`).join('')}
           ${e.estado === 'por_aprobar' ? `<div class="sec" style="margin-top:8px"><textarea class="nota" placeholder="Si algo está mal, dilo con tus palabras: qué hiciste y qué pasó" style="min-height:54px"></textarea>
             <div class="fila" style="margin-top:6px"><button class="on" data-revisar="aprobar" data-enc="${esc(e.id)}">✔ Aprobar</button><button data-revisar="regresar" data-enc="${esc(e.id)}">↩ Regresar a corregir</button></div></div>` : ''}
@@ -235,6 +238,11 @@ document.addEventListener('click', async (ev) => {
       const w = window.open('', '_blank');      // abrir ya: despues de esperar, el navegador lo bloquea
       try { const { puerto } = await api(`/api/proyectos/${b.dataset.jugar}/jugar`, { method: 'POST' }); const u = `http://${location.hostname}:${puerto}${b.dataset.ruta || '/'}`; if (w) w.location = u; else location.href = u; }
       catch (e) { w?.close(); throw e; }
+    }
+    else if (b.dataset.espera) {
+      const caja = b.closest('details');
+      await api(`/api/encargos/${abierta.pid}/${abierta.mid}/${b.dataset.espera}/espera`, { method: 'POST', body: JSON.stringify({ a: [...caja.querySelectorAll('input:checked')].map((x) => x.value) }) });
+      caja.open = false; await cargarDetalle(abierta.pid, abierta.mid, false);
     }
     else if (b.dataset.revisar) {
       const nota = b.closest('.enc').querySelector('.nota');
