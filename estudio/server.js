@@ -139,6 +139,8 @@ async function remoto(t, cmd, timeoutMs = 600000) {
 
 // ---------------- despachador ----------------
 const ocupados = new Map();     // tallerId -> { clave, desde }
+const descanso = new Map();     // tallerId -> hasta cuando no intentar (no pudo cargar un modelo)
+const DESCANSO_S = Number(process.env.GREMIO_DESCANSO || 120);
 const repos = new Set();        // repos con un encargo de codigo corriendo
 const sesiones = new Map();     // tallerId -> { modelo (rel) | null, ultimoUso }
 const clientes = new Set();
@@ -150,8 +152,9 @@ const enUsoAjeno = (t, L) => !ocupados.has(t.id) && L.enLinea && Number(L.gpu?.u
 const llaveCand = (c) => `${c.taller}|${c.modelo}`;
 
 let despachando = false;
+let preparado = false;          // hasta que recuperar() deje las maquinas sueltas no se reparte nada
 async function despachar() {
-  if (despachando) return;
+  if (despachando || !preparado) return;
   despachando = true;
   try { await despacharUnaVez(); } finally { despachando = false; }
 }
@@ -162,7 +165,7 @@ async function despacharUnaVez() {
   const ts = (await talleresCfg()).filter((t) => est.talleres[t.id]?.habilitado !== false);
   const libres = [];
   for (const t of ts) {
-    if (ocupados.has(t.id)) continue;
+    if (ocupados.has(t.id) || (descanso.get(t.id) || 0) > Date.now()) continue;
     const L = await infoLab(t, true);
     if (L.enLinea && !L.labCorriendo && !enUsoAjeno(t, L)) libres.push(t);
   }
@@ -339,7 +342,16 @@ async function correr(t, pid, mesaId, encId, cand) {
       const s = sesiones.get(t.id);
       if (s?.modelo !== cand.rel) {
         log({ tipo: 'modelo', texto: `cargando ${cand.rel} en ${t.id}...` });
-        await remoto(t, `${t.lab_dir || '~/lab'}/gremio-llm usar ${q(cand.rel)} ${Number(t.ctx) || 32768}`);
+        sesiones.delete(t.id);
+        try { await remoto(t, `${t.lab_dir || '~/lab'}/gremio-llm usar ${q(cand.rel)} ${Number(t.ctx) || 32768}`); }
+        catch (err) {
+          if (/no cargo/.test(err.stderr || '')) {      // decir el motivo que dio llama-server, no solo "no cargo"
+            const { stdout } = await remoto(t, `tail -n 200 ${t.lab_dir || '~/lab'}/logs/gremio_srv.log | grep -iE "error|fail|unable|out of memory|cannot|couldn" | tail -n 3; nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader 2>/dev/null; true`, 20000).catch(() => ({ stdout: '' }));
+            const e2 = new Error(`no cargo el modelo en ${t.id}: ${stdout.trim().split('\n').join(' | ').slice(-500) || 'sin detalle en el log'}`);
+            e2.carga = true; throw e2;
+          }
+          throw err;
+        }
         log({ tipo: 'modelo', texto: `${cand.nombre} listo` });
       }
       sesiones.set(t.id, { modelo: cand.rel, ultimoUso: Date.now() });
@@ -349,7 +361,7 @@ async function correr(t, pid, mesaId, encId, cand) {
       else r = await trabajoTexto(taller, P, m, e, destino, log);
     }
   } catch (err) {
-    r = { ok: false, motivo: (err.stderr || err.message || String(err)).toString().trim().split('\n').slice(-2).join(' ').slice(0, 300) };
+    r = { ok: false, motivo: (err.stderr || err.message || String(err)).toString().trim().split('\n').slice(-2).join(' ').slice(0, err.carga ? 560 : 300), carga: !!err.carga };
     if (err.code === 3 || /lab esta ocupado/.test(r.motivo)) r.ocupado = true;   // la maquina estaba ocupada: no es culpa del modelo
     log({ tipo: 'error', texto: r.motivo });
   }
@@ -361,6 +373,10 @@ async function correr(t, pid, mesaId, encId, cand) {
 
   await mutar(pid, async (P2) => {
     const se2 = estEnc(P2, { clave: `${mesaId}/${encId}` });
+    if (r.carga) {      // no es culpa del modelo: la maquina descansa y se repite; a la tercera si cuenta
+      const n = (se2.cargas ||= {})[llaveCand(cand)] = (se2.cargas[llaveCand(cand)] || 0) + 1;
+      if (n < 3) { r.ocupado = true; descanso.set(t.id, Date.now() + DESCANSO_S * 1000); } else delete se2.cargas[llaveCand(cand)];
+    }
     if (!r.ocupado) se2.intentos.push({ llave: llaveCand(cand), taller: t.id, modelo: cand.nombre, ok: r.ok, motivo: r.motivo || null, fecha: ahora(), seg: Math.round((Date.now() - inicio) / 1000) });
     if (r.ok) {
       se2.estado = pideAprobar(m) ? 'por_aprobar' : 'hecho';
@@ -814,6 +830,7 @@ async function recuperar() {
     } catch (err) { console.error(`recuperar ${pid}:`, err.message); }
   }
   // un reinicio deja modelos cargados y el candado del lab tomado: soltarlos (si la fabrica sigue, los vuelve a tomar)
-  for (const t of await talleresCfg()) soltar(t).catch(() => {});
+  // y esperar a que terminen: cargar un modelo mientras vuelve el servicio normal los hace pelear por la VRAM y el puerto
+  await Promise.all((await talleresCfg()).map((t) => soltar(t).catch(() => {})));
 }
-recuperar().finally(() => setInterval(() => despachar().catch((err) => console.error('despachar:', err.message)), TICK_S * 1000));
+recuperar().finally(() => { preparado = true; despachar().catch(() => {}); setInterval(() => despachar().catch((err) => console.error('despachar:', err.message)), TICK_S * 1000); });
