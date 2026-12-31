@@ -10,11 +10,32 @@ import path from 'node:path';
 
 const repo = path.resolve(process.argv[2] || '.');
 const captura = path.resolve(process.argv[3] || 'captura.png');
+const EXIGE_INTRO = process.env.GREMIO_EXIGE_INTRO !== '0';
 const MAX_INTRO_MS = Number(process.env.GREMIO_MAX_INTRO_MS || 75000);
 const problemas = [], avisos = [], datos = {};
 const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
 const anotar = (lista, t) => { const s = String(t).slice(0, 700); if (lista.length < 8 && !lista.includes(s)) lista.push(s); };
 const IGNORAR = /favicon|pointer ?lock|AudioContext|GPU stall/i;   // ruido normal sin pantalla ni usuario
+
+// corre antes que el juego: cuenta cuadros, permite pausar el dibujo y copiar el canvas justo al dibujarse
+function preparar() {
+  const raf = window.requestAnimationFrame.bind(window);
+  const S = window.__prueba = { cuadros: 0, ms: 0, pausa: false, espera: [], pedir: false, foto: null };
+  window.requestAnimationFrame = (cb) => {
+    if (S.pausa) { S.espera.push(cb); return 0; }
+    return raf((t) => {
+      if (S.pausa) { S.espera.push(cb); return; }
+      const a = performance.now();
+      try { cb(t); } finally {
+        S.cuadros++; S.ms = Math.round(performance.now() - a);
+        if (S.pedir) {
+          const c = [...document.querySelectorAll('canvas')].sort((x, y) => y.width * y.height - x.width * x.height)[0];
+          if (c) { try { S.foto = c.toDataURL('image/png').split(',')[1]; } catch { /* sin foto */ } S.pedir = false; S.pausa = true; }
+        }
+      }
+    });
+  };
+}
 
 // que hay en pantalla: canvas grande visible, imagen grande encima (intro) y texto
 function mirar() {
@@ -62,8 +83,9 @@ try {
   if (!arriba) throw new Error(`vite no arranco: ${salidaVite.slice(-500)}`);
 
   navegador = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
-  const p = await navegador.newPage({ viewport: { width: 640, height: 360 } });
+  const p = await navegador.newPage({ viewport: { width: 480, height: 270 } });
   p.setDefaultTimeout(60000);
+  await p.addInitScript(preparar);
   p.on('pageerror', (e) => {
     const donde = (e.stack || '').split('\n').filter((l) => /\/src\//.test(l)).slice(0, 3).join(' ').replaceAll(url, '');
     const t = `error de JavaScript: ${e.message} ${donde}`;
@@ -73,27 +95,43 @@ try {
     if (m.type() !== 'error' || /Failed to load resource/.test(m.text())) return;
     anotar(IGNORAR.test(m.text()) ? avisos : problemas, `console.error: ${m.text()}`);
   });
-  p.on('response', (r) => { if (r.status() >= 400 && !IGNORAR.test(r.url())) anotar(problemas, `HTTP ${r.status()}: ${r.url().replace(url, '/')}`); });
+  p.on('response', (r) => {
+    // vite contesta index.html (200) cuando un archivo no existe: hay que delatarlo
+    if (/\.(md|txt|json|png|jpe?g|webp)$/i.test(new URL(r.url()).pathname) && /text\/html/.test(r.headers()['content-type'] || '')) anotar(!EXIGE_INTRO && /intro/.test(r.url()) ? avisos : problemas, `el archivo ${new URL(r.url()).pathname} NO existe (vite devolvio index.html en su lugar)`); if (r.status() >= 400 && !IGNORAR.test(r.url())) anotar(problemas, `HTTP ${r.status()}: ${r.url().replace(url, '/')}`); });
 
   await p.goto(url, { waitUntil: 'load' });
-  await dormir(3000);
-  let v = await p.evaluate(mirar);
   const inicio = Date.now();
-  datos.vio_intro = v.imagen;
+  const linea = [];
+  const ver = async () => {
+    const x = await p.evaluate(mirar);
+    const s = `${Math.round((Date.now() - inicio) / 1000)}s: ${[x.imagen && 'imagen grande', x.canvas && 'canvas', x.texto && `texto "${x.texto.slice(0, 50)}"`].filter(Boolean).join(' + ') || 'nada'}`;
+    if (linea.length < 12 && linea.at(-1)?.split(': ')[1] !== s.split(': ')[1]) linea.push(s);
+    datos.vio_intro ||= x.imagen;
+    return x;
+  };
+  datos.vio_intro = false;
+  let v;
+  for (let i = 0; i < 12; i++) { v = await ver(); await dormir(300); }   // mirar seguido desde el inicio, sin tocar nada
   // un clic cada segundo y medio, como un jugador que salta las tarjetas
   while ((v.imagen || !v.canvas) && Date.now() - inicio < MAX_INTRO_MS) {
-    await p.mouse.click(320, 180);
+    await p.mouse.click(240, 135);
     await dormir(1500);
-    v = await p.evaluate(mirar);
-    datos.vio_intro ||= v.imagen;
+    v = await ver();
   }
-  if (!v.imagen) { await p.mouse.click(320, 180); await dormir(4000); v = await p.evaluate(mirar); }
+  if (!v.imagen) { await p.mouse.click(240, 135); await dormir(4000); v = await ver(); }
+  datos.que_se_vio = linea;
   Object.assign(datos, { canvas_visible: v.canvas, intro_encima: v.imagen, texto_en_pantalla: v.texto, window_game: v.game });
   if (!v.canvas) anotar(problemas, 'despues de la intro no hay ningun <canvas> visible: el juego 3D no arranco');
   if (v.imagen) anotar(problemas, 'la intro (o una imagen grande) sigue tapando la pantalla: nunca se quita para dejar ver el juego');
-  if (!datos.vio_intro) anotar(problemas, 'no aparecio la intro con imagenes al abrir el juego: debe conservarse');
+  if (!datos.vio_intro) anotar(EXIGE_INTRO ? problemas : avisos, 'no aparecio la intro con imagenes al abrir el juego: debe conservarse');
 
-  const png = await p.screenshot();
+  // pausar el dibujo antes de la captura: sin GPU un juego pesado nunca deja tomarla
+  await p.evaluate(() => { window.__prueba.pedir = true; });
+  await p.waitForFunction(() => window.__prueba.foto, null, { timeout: 40000, polling: 300 }).catch(() => {});
+  const S = await p.evaluate(() => { window.__prueba.pausa = true; const { cuadros, ms, foto } = window.__prueba; return { cuadros, ms, foto }; });
+  datos.cuadros_dibujados = S.cuadros; datos.ms_por_cuadro = S.ms;
+  if (v.canvas && !S.cuadros) anotar(problemas, 'el canvas existe pero no se dibujo ni un cuadro: falta el ciclo con requestAnimationFrame');
+  const png = await p.screenshot({ timeout: 20000 }).catch((e) => { if (S.foto) return Buffer.from(S.foto, 'base64'); throw e; });
   await fs.mkdir(path.dirname(captura), { recursive: true });
   await fs.writeFile(captura, png);
   const aux = await navegador.newPage();
@@ -107,7 +145,7 @@ try {
     return { brillo: Math.round(s / n), contraste: Math.round(Math.sqrt(Math.max(0, s2 / n - (s / n) ** 2)) * 10) / 10, color_promedio: [r, ve, a].map((x) => Math.round(x / n)) };
   }, png.toString('base64'));
   Object.assign(datos, px);
-  if (px.contraste < 5) anotar(problemas, `la pantalla es de un solo color (promedio rgb ${px.color_promedio.join(',')}): no se ven pasillos. Revisa camara, luces, tamano del canvas, que se llame a render en cada cuadro y que los chunks se agreguen a la escena`);
+  if (px.contraste < 5) anotar(problemas, `la pantalla es de un solo color (promedio rgb ${px.color_promedio.join(',')}): no se ven pasillos. Si el color es el de la pared, el jugador aparece pegado a un muro o dentro de el; si no, revisa camara, luces, tamano del canvas, que se llame a render en cada cuadro y que los chunks se agreguen a la escena`);
   else if (px.brillo < 12) anotar(problemas, `la pantalla esta casi negra (brillo ${px.brillo} de 255): faltan luces o la camara esta dentro de una pared`);
 } catch (e) { anotar(problemas, `la prueba fallo: ${e.message}`); }
 await fin();

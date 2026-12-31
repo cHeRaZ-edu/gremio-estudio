@@ -7,6 +7,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 const MAX_SALIDA = 4000; // caracteres por resultado de herramienta
+const MAX_LECTURA = 14000; // al leer codigo: suficiente para no esconder la mitad del archivo
+const MAX_RESPUESTA = 12000; // tokens por paso: corta razonamientos que no acaban
 
 const PERMITIDOS = new Set([
   'npm', 'npx', 'node', 'ls', 'cat', 'mkdir', 'mv', 'rm', 'cp', 'touch',
@@ -36,18 +38,24 @@ export function validarComando(cmd) {
   for (const p of partes.slice(1)) {
     if (p.startsWith('/') || p.split('/').includes('..') || p.startsWith('~')) return `argumento fuera del repo: ${p}`;
   }
+  if (/^(npx\s+(-\S+\s+)*)?vite(\s+(dev|serve|preview|--\S+).*)?$/.test(limpio.trim()) || /^npm\s+(run\s+)?(dev|start|preview|serve)\b/.test(limpio.trim())) return 'ese comando deja un servidor abierto y nunca termina. Para ver el juego usa probar_juego (ya levanta su propio servidor) o npm run shot';
   return null;
 }
 
-function ejecutar(cmd, cwd, timeoutMs = 180000) {
+export function ejecutar(cmd, cwd, timeoutMs = 180000) {
   return new Promise((resolve) => {
-    const hijo = spawn('bash', ['-lc', cmd], { cwd, env: { ...process.env, CI: '1', FORCE_COLOR: '0', NO_COLOR: '1' } });
+    const hijo = spawn('bash', ['-lc', cmd], { cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, CI: '1', FORCE_COLOR: '0', NO_COLOR: '1' } });
     let salida = '';
     const add = (d) => { salida += d.toString(); if (salida.length > 200000) salida = salida.slice(-200000); };
     hijo.stdout.on('data', add);
     hijo.stderr.on('data', add);
-    const t = setTimeout(() => { hijo.kill('SIGKILL'); salida += `\n[timeout ${timeoutMs / 1000}s]`; }, timeoutMs);
-    hijo.on('close', (code) => { clearTimeout(t); resolve({ code, salida: salida.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '') }); });
+    let listo = false;
+    const matar = () => { try { process.kill(-hijo.pid, 'SIGKILL'); } catch { /* ya no existe */ } };   // con todo y sus hijos
+    const fin = (code) => { if (listo) return; listo = true; clearTimeout(t); resolve({ code, salida: salida.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '') }); };
+    const t = setTimeout(() => { salida += `\n[timeout ${timeoutMs / 1000}s]`; matar(); fin(124); }, timeoutMs);
+    hijo.on('error', (e) => { salida += e.message; fin(127); });
+    hijo.on('exit', (code) => setTimeout(() => { matar(); fin(code); }, 300));   // no esperar a procesos que se queden de fondo
+    hijo.on('close', fin);
   });
 }
 
@@ -74,8 +82,9 @@ function postJSON(url, headers, cuerpo, timeoutMs) {
 
 const HERRAMIENTAS = [
   { type: 'function', function: { name: 'listar', description: 'Lista archivos de una carpeta del repo (sin node_modules ni .git).', parameters: { type: 'object', properties: { ruta: { type: 'string', description: 'carpeta relativa al repo, por defecto .' } } } } },
-  { type: 'function', function: { name: 'leer', description: 'Lee un archivo del repo.', parameters: { type: 'object', properties: { ruta: { type: 'string' } }, required: ['ruta'] } } },
+  { type: 'function', function: { name: 'leer', description: 'Lee un archivo del repo con numeros de linea. Si es largo, pide el resto con desde.', parameters: { type: 'object', properties: { ruta: { type: 'string' }, desde: { type: 'integer', description: 'primera linea, por defecto 1' }, hasta: { type: 'integer' } }, required: ['ruta'] } } },
   { type: 'function', function: { name: 'escribir', description: 'Crea o reemplaza un archivo completo del repo.', parameters: { type: 'object', properties: { ruta: { type: 'string' }, contenido: { type: 'string' } }, required: ['ruta', 'contenido'] } } },
+  { type: 'function', function: { name: 'reemplazar', description: 'Cambia un pedazo de un archivo sin reescribirlo. buscar debe ser texto exacto (sin numeros de linea) y aparecer una sola vez. Preferida para corregir archivos que ya existen.', parameters: { type: 'object', properties: { ruta: { type: 'string' }, buscar: { type: 'string' }, poner: { type: 'string' } }, required: ['ruta', 'buscar', 'poner'] } } },
   { type: 'function', function: { name: 'ejecutar', description: 'Ejecuta UN comando en la raiz del repo (npm, npx, node, ls, cat, mkdir, mv, rm, cp, grep, git status/diff/log/add). Sin ; && | ni redirecciones.', parameters: { type: 'object', properties: { comando: { type: 'string' } }, required: ['comando'] } } },
   { type: 'function', function: { name: 'traer', description: 'Copia un asset aprobado del espacio de trabajo del proyecto (otras mesas) al repo. origen es relativo al espacio de trabajo (ej. arte/intro/bici-1.png); destino relativo al repo (ej. public/img/bici.png).', parameters: { type: 'object', properties: { origen: { type: 'string' }, destino: { type: 'string' } }, required: ['origen', 'destino'] } } },
   { type: 'function', function: { name: 'terminar', description: 'Marca el encargo como hecho. Llamalo solo cuando todo funcione.', parameters: { type: 'object', properties: { resumen: { type: 'string' } }, required: ['resumen'] } } },
@@ -111,7 +120,21 @@ async function usarHerramienta(nombre, args, repo, raiz) {
       return `ok: ${args.origen} -> ${args.destino}`;
     }
     case 'listar': return await listar(repo, args.ruta);
-    case 'leer': return recortar(await fs.readFile(dentroDelRepo(repo, args.ruta), 'utf8'));
+    case 'leer': {
+      const lineas = (await fs.readFile(dentroDelRepo(repo, args.ruta), 'utf8')).split('\n');
+      const ini = Math.max(1, Number(args.desde) || 1), tope = Math.min(lineas.length, Number(args.hasta) || lineas.length);
+      let out = '', n = ini;
+      for (; n <= tope; n++) { const l = `${n}| ${lineas[n - 1].slice(0, 1000)}\n`; if (out && out.length + l.length > MAX_LECTURA) break; out += l; }
+      return out + (n <= tope ? `[sigue: el archivo tiene ${lineas.length} lineas, pide desde=${n}]` : `[fin, ${lineas.length} lineas]`);
+    }
+    case 'reemplazar': {
+      const abs = dentroDelRepo(repo, args.ruta);
+      const txt = await fs.readFile(abs, 'utf8');
+      const veces = args.buscar ? txt.split(args.buscar).length - 1 : 0;
+      if (veces !== 1) return `ERROR: "buscar" aparece ${veces} veces en ${args.ruta}, debe aparecer exactamente 1. Lee el archivo y copia el texto exacto con mas contexto.`;
+      await fs.writeFile(abs, txt.replace(args.buscar, () => args.poner ?? ''));
+      return `ok: ${args.ruta} cambiado`;
+    }
     case 'escribir': {
       const abs = dentroDelRepo(repo, args.ruta);
       await fs.mkdir(path.dirname(abs), { recursive: true });
@@ -141,7 +164,7 @@ export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', 
   const sistema = [
     `Eres un miembro del gremio con el oficio "${encargo.oficio}". Trabajas solo en el repo del proyecto "${encargo.proyecto}".`,
     'Reglas: haz SOLO lo que pide el encargo, nada de milestones futuros. Usa las herramientas una a la vez.',
-    'Escribe archivos completos con "escribir". Comprueba tu trabajo con "ejecutar". Cuando todo funcione llama a "terminar".',
+    'Para archivos nuevos usa "escribir"; para corregir los que ya existen usa "reemplazar". Comprueba tu trabajo con "ejecutar". Cuando todo funcione llama a "terminar".',
     'No hagas commit ni push: el estudio hace el commit al terminar.',
     '', '## AGENTS.md', agents, '', '## DESIGN.md', design,
     ...(assets ? ['', '## Assets aprobados de otras mesas (usa la herramienta "traer" para copiarlos al repo)', assets] : []),
@@ -165,7 +188,7 @@ export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', 
     try {
       const espera = (taller.timeoutMin || 30) * 60000;
       resp = await postJSON(`${taller.url}/chat/completions`, headers,
-        { model: taller.modelo, messages: mensajes, tools: herramientas, tool_choice: 'auto', temperature: 0.3 }, espera);
+        { model: taller.modelo, messages: mensajes, tools: herramientas, tool_choice: 'auto', temperature: 0.3, max_tokens: MAX_RESPUESTA }, espera);
     } catch (e) {
       log({ tipo: 'error', texto: `fallo al llamar al modelo: ${e.message}` });
       return { ok: false, motivo: e.message, pasos: paso, tokens };
@@ -174,6 +197,12 @@ export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', 
     tokens = resp.usage?.prompt_tokens ?? tokens;
     log({ tipo: 'contexto', tokens, presupuesto, ctx: taller.ctx });
     const msg = resp.choices?.[0]?.message || {};
+    if (resp.choices?.[0]?.finish_reason === 'length') {
+      log({ tipo: 'error', texto: `el modelo se extendio mas de ${MAX_RESPUESTA} tokens en un paso: se corta y sigue` });
+      mensajes.push({ role: 'assistant', content: (msg.content || '').slice(0, 1000) || '(respuesta cortada)' });
+      mensajes.push({ role: 'user', content: 'Tu respuesta fue demasiado larga y se corto. Deja de analizar: haz UNA accion concreta y chica con una herramienta.' });
+      continue;
+    }
     const llamadas = msg.tool_calls || [];
     mensajes.push({ role: 'assistant', content: msg.content || '', ...(llamadas.length ? { tool_calls: llamadas } : {}) });
     if (msg.content) log({ tipo: 'modelo', texto: msg.content.slice(0, 2000) });
@@ -203,6 +232,7 @@ export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', 
         log({ tipo: 'fin', texto: args.resumen || '' });
         return { ok: true, resumen: args.resumen || '', pasos: paso, tokens };
       }
+      if (nombre === 'ejecutar') log({ tipo: 'modelo', texto: `corriendo: ${args.comando}` });
       let resultado;
       try { resultado = await usarHerramienta(nombre, args, repo, raiz); } catch (e) { resultado = `ERROR: ${e.message}`; }
       const etiqueta = nombre === 'ejecutar' ? args.comando : nombre === 'traer' ? `${args.origen} -> ${args.destino}` : (args.ruta || '.');
@@ -218,7 +248,6 @@ export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', 
   return { ok: false, motivo: `sin terminar en ${maxPasos} pasos`, pasos: maxPasos, tokens };
 }
 
-export { ejecutar };
 
 // ---------- encargos que no son codigo ----------
 

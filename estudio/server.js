@@ -358,13 +358,13 @@ async function trabajoImagen(t, P, m, e, cand, destino, log) {
 }
 
 // abre el juego en un navegador y resume el resultado para el modelo
-async function probarJuego(repo, captura) {
+async function probarJuego(repo, captura, exigeIntro) {
   let d;
   try {
-    const { stdout } = await sh(process.execPath, [path.join(AQUI, 'probar-juego.mjs'), repo, captura], { timeout: 270000, maxBuffer: 4 * 1024 * 1024 });
+    const { stdout } = await sh(process.execPath, [path.join(AQUI, 'probar-juego.mjs'), repo, captura], { timeout: 270000, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, GREMIO_EXIGE_INTRO: exigeIntro ? '1' : '0' } });
     d = JSON.parse(stdout.trim().split('\n').pop());
   } catch (err) { d = { ok: false, problemas: [`no se pudo probar: ${(err.stderr || err.message).slice(-400)}`], avisos: [], datos: {} }; }
-  const texto = [d.ok ? 'OK: el juego abre y se ve algo en pantalla.' : 'FALLA:', ...d.problemas.map((x) => `- ${x}`), `datos: ${JSON.stringify(d.datos)}`].join('\n');
+  const texto = [d.ok ? 'OK: el juego abre y se ve algo en pantalla.' : 'FALLA:', ...d.problemas.map((x) => `- ${x}`), ...d.avisos.map((x) => `aviso: ${x}`), `datos: ${JSON.stringify(d.datos)}`].join('\n');
   return { ok: d.ok, problemas: d.problemas, texto };
 }
 
@@ -379,7 +379,7 @@ async function trabajoCodigo(taller, P, m, e, log) {
   }
   // mesas con "prueba": "juego": no basta compilar, el juego debe abrir y verse
   const rutaCaptura = path.join(m.carpeta, `${e.id}-${Date.now().toString(36)}.png`);
-  const probar = m.prueba === 'juego' ? () => probarJuego(P.repo, path.join(P.raiz, rutaCaptura)) : null;
+  const probar = m.prueba === 'juego' ? () => probarJuego(P.repo, path.join(P.raiz, rutaCaptura), e.exige_intro) : null;
   let r = await correrEncargo({ probar, encargo, taller, repo: P.repo, raiz: P.raiz, assets: resumenAssets(P), maxPasos: e.max_pasos || m.max_pasos || 40, log, cancelado: () => false });
 
   // el modelo dice que termino: comprobarlo nosotros con npm run check (si el proyecto lo tiene)
