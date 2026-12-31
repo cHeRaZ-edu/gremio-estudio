@@ -52,7 +52,12 @@ function prepararMovimiento() {
     const original = r.render;
     r.render = function (escena, cam) {
       const x = original.apply(this, arguments);
-      if (cam?.isPerspectiveCamera) { const m = cam.matrixWorld.elements; S.camara = { x: m[12], z: m[14], fx: -m[8], fz: -m[10], n: (S.camara?.n || 0) + 1 }; }
+      if (cam?.isPerspectiveCamera) { const m = cam.matrixWorld.elements; S.camara = { x: m[12], z: m[14], fx: -m[8], fz: -m[10], n: (S.camara?.n || 0) + 1 };
+        // historial: la ultima vista de cada cuadro, que es la que llega al monitor
+        const h = (S.hist ||= []), t = document.timeline.currentTime, v = [m[12], m[13], m[14], -m[8], -m[9], -m[10]];
+        if (h.length && h.at(-1).t === t) h.at(-1).v = v; else h.push({ t, v });
+        if (h.length > 90) h.shift();
+      }
       return x;
     };
   });
@@ -60,6 +65,30 @@ function prepararMovimiento() {
   let candado = null;
   Object.defineProperty(document, 'pointerLockElement', { configurable: true, get: () => candado });
   Element.prototype.requestPointerLock = function () { candado = this; setTimeout(() => document.dispatchEvent(new Event('pointerlockchange')), 0); return Promise.resolve(); };
+}
+
+// parpadeo: la vista salta entre dos lugares (A, B, A, B...) porque dos partes del codigo mueven la camara
+async function probarParpadeo(p, problemas, datos) {
+  const medir = async (tecla) => {
+    await p.evaluate(() => { window.__prueba.hist = []; });
+    if (tecla) await p.keyboard.down(tecla);
+    const t0 = Date.now();
+    while (Date.now() - t0 < 8000 && await p.evaluate(() => (window.__prueba.hist || []).length) < 45) await dormir(100);
+    if (tecla) await p.keyboard.up(tecla);
+    const v = (await p.evaluate(() => window.__prueba.hist || [])).map((x) => x.v);
+    const dist = (a, b, i) => Math.hypot(a[i] - b[i], a[i + 1] - b[i + 1], a[i + 2] - b[i + 2]);
+    let saltos = 0, mayor = 0, giros = 0;
+    for (let i = 0; i + 2 < v.length; i++) {
+      const lugar = dist(v[i], v[i + 1], 0), mira = dist(v[i], v[i + 1], 3);
+      if (lugar > 0.02 && dist(v[i], v[i + 2], 0) < lugar * 0.4) { saltos++; mayor = Math.max(mayor, lugar); }
+      else if (mira > 0.01 && dist(v[i], v[i + 2], 3) < mira * 0.4) giros++;
+    }
+    const n = Math.max(1, v.length - 2);
+    return v.length < 10 ? '' : saltos / n > 0.2 ? `la camara salta ${mayor.toFixed(2)} m de ida y vuelta entre un cuadro y el siguiente` : giros / n > 0.2 ? 'la camara cambia de direccion de ida y vuelta entre un cuadro y el siguiente' : '';
+  };
+  const quieto = await medir(null), andando = quieto ? '' : await medir('KeyW');
+  datos.parpadeo = quieto || andando || 'no';
+  if (quieto || andando) problemas.push(`parpadeo con el mouse capturado${quieto ? '' : ' y W presionada'}: ${quieto || andando}. Se ve doble o vibrando. Algo mas mueve la camara ademas del jugador: busca dos ciclos de dibujo o dos lineas que escriban camera.position o camera.rotation (por ejemplo una camara automatica copiada de otra pieza) y deja solo una`);
 }
 
 // camina con cada tecla y compara el desplazamiento contra la direccion a la que mira la camara
@@ -162,7 +191,8 @@ try {
   const p = await navegador.newPage({ viewport: { width: 480, height: 270 } });
   p.setDefaultTimeout(60000);
   await p.addInitScript(preparar);
-  if (process.env.GREMIO_MOVIMIENTO === 'primera_persona') await p.addInitScript(prepararMovimiento);
+  const MUEVE = process.env.GREMIO_MOVIMIENTO === 'primera_persona', ES3D = MUEVE || process.env.GREMIO_ESCENA === '3d';
+  if (ES3D) await p.addInitScript(prepararMovimiento);
   p.on('pageerror', (e) => {
     const donde = (e.stack || '').split('\n').filter((l) => /\/src\//.test(l)).slice(0, 3).join(' ').replaceAll(url, '');
     const t = `error de JavaScript: ${e.message} ${donde}`;
@@ -240,10 +270,11 @@ try {
   else if (px.brillo < 12) anotar(problemas, `la pantalla esta casi negra (brillo ${px.brillo} de 255): faltan luces o la camara esta dentro de una pared`);
 
   // al final, para que la captura sea la vista con la que arranca el juego
-  if (process.env.GREMIO_MOVIMIENTO === 'primera_persona' && !problemas.length) {
+  if (ES3D && v.canvas && !problemas.length) {
     await p.evaluate(() => { const S = window.__prueba; S.pausa = false; for (const cb of S.espera.splice(0)) window.requestAnimationFrame(cb); });
     await dormir(500);
-    await probarMovimiento(p, problemas, datos);
+    if (await p.evaluate(() => !!window.__prueba.camara)) await probarParpadeo(p, problemas, datos);
+    if (MUEVE && !problemas.length) await probarMovimiento(p, problemas, datos);
   }
 } catch (e) { anotar(problemas, `la prueba fallo: ${e.message}`); }
 await fin();

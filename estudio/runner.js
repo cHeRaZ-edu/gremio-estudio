@@ -207,7 +207,7 @@ export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', 
     if (probar) {
       const pr = await probar();
       log({ tipo: 'herramienta', nombre: 'probar_juego', resumen: `ultima revision: ${pr.ok ? 'si funciona' : 'todavia falla'}`, salida: pr.texto.slice(0, 600) });
-      if (pr.ok) return { ok: true, resumen: `funciona (se detuvo por: ${motivo})`, pasos, tokens };
+      if (pr.ok) return { ok: true, resumen: `abre sin errores, pero el modelo no confirmo que cumpla lo que pediste (se detuvo por: ${motivo}). Revisalo con calma`, pasos, tokens };
     }
     return { ok: false, motivo, pasos, tokens };
   };
@@ -284,7 +284,7 @@ export async function correrEncargo({ encargo, taller, repo, raiz, assets = '', 
         ultimaFalla = falla; ultimaPrueba = pr.texto.slice(0, 1800);
         if (iguales >= 3) reiniciar = 'la misma falla 3 veces';
         if (nombre === 'probar_juego' || !pr.ok) {      // terminar no cuenta mientras el juego no abra
-          mensajes.push({ role: 'tool', tool_call_id: ll.id, content: (pr.ok ? 'YA FUNCIONA. No sigas revisando: corre npm run check si no lo has hecho y llama a terminar.\n' : '') + (nombre === 'terminar' ? 'NO ACEPTADO, el juego todavia falla. Corrigelo y vuelve a intentar.\n' : '') + recortar(pr.texto) });
+          mensajes.push({ role: 'tool', tool_call_id: ll.id, content: (pr.ok ? 'ABRE Y NO TIENE ERRORES. Esta prueba no juzga si se parece a lo pedido: si el encargo trae otra forma de comprobarlo, usala. Si ya cumple, corre npm run check y llama a terminar; no revises de mas.\n' : '') + (nombre === 'terminar' ? 'NO ACEPTADO, el juego todavia falla. Corrigelo y vuelve a intentar.\n' : '') + recortar(pr.texto) });
           continue;
         }
       }
