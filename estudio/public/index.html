@@ -173,6 +173,8 @@ async function cargarDetalle(pid, mid, conLog = true) {
             ${d.encargos.filter((x) => x.id !== e.id && x.estado !== 'hecho').map((x) => `<label style="display:block;margin:4px 0"><input type="checkbox" value="${esc(x.id)}" ${e.espera?.includes(x.id) ? 'checked' : ''}> ${esc(x.titulo)}</label>`).join('') || '<div class="tenue">No hay otras piezas sin aprobar.</div>'}
             <button class="peq" data-espera="${esc(e.id)}">Guardar orden</button></details>` : ''}
           ${(e.notas || []).map((n) => `<div class="tenue">↩ ${esc(n)}</div>`).join('')}
+          ${e.estado === 'hecho' && d.modo === 'piezas' ? `<details class="espera"><summary class="tenue">Corregir algo</summary><textarea class="nota" placeholder="Qué está mal, con tus palabras" style="min-height:54px"></textarea>
+            <button class="peq" data-revisar="regresar" data-enc="${esc(e.id)}">↩ Regresar a corregir</button></details>` : ''}
           ${e.estado === 'por_aprobar' ? `<div class="sec" style="margin-top:8px"><textarea class="nota" placeholder="Si algo está mal, dilo con tus palabras: qué hiciste y qué pasó" style="min-height:54px"></textarea>
             <div class="fila" style="margin-top:6px"><button class="on" data-revisar="aprobar" data-enc="${esc(e.id)}">✔ Aprobar</button><button data-revisar="regresar" data-enc="${esc(e.id)}">↩ Regresar a corregir</button></div></div>` : ''}
           ${(e.intentos || []).map((i) => `<div class="intento ${i.ok ? '' : 'mal'}">${i.ok ? '✔' : '✖'} ${esc(i.modelo)} @ ${esc(i.taller)} · ${i.seg}s${i.motivo ? ' · ' + esc(i.motivo) : ''}</div>`).join('')}
@@ -247,7 +249,7 @@ document.addEventListener('click', async (ev) => {
     else if (b.dataset.revisar) {
       const nota = b.closest('.enc').querySelector('.nota');
       await api(`/api/encargos/${abierta.pid}/${abierta.mid}/${b.dataset.enc}/${b.dataset.revisar}`, { method: 'POST', body: JSON.stringify({ nota: nota.value }) });
-      nota.value = ''; await refrescar();
+      nota.value = ''; const caja = b.closest('details'); if (caja) caja.open = false; await refrescar();
     }
     else if (b.dataset.pproy) { const p = V.proyectos.find((x) => x.id === b.dataset.pproy); await api(`/api/proyectos/${p.id}`, { method: 'POST', body: JSON.stringify({ pausado: !p.pausado }) }); await refrescar(); }
     else if (b.id === 'cerrar') { $('#detalle').classList.remove('abierto'); abierta = null; logActual = null; }
