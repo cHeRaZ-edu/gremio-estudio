@@ -57,6 +57,7 @@ function prepararMovimiento() {
         const h = (S.hist ||= []), t = document.timeline.currentTime, v = [m[12], m[13], m[14], -m[8], -m[9], -m[10]];
         if (h.length && h.at(-1).t === t) h.at(-1).v = v; else h.push({ t, v });
         if (h.length > 90) h.shift();
+        if (S.vigila) S.vigila(escena, m[12], m[13], m[14]);
       }
       return x;
     };
@@ -89,6 +90,67 @@ async function probarParpadeo(p, problemas, datos) {
   const quieto = await medir(null), andando = quieto ? '' : await medir('KeyW');
   datos.parpadeo = quieto || andando || 'no';
   if (quieto || andando) problemas.push(`parpadeo con el mouse capturado${quieto ? '' : ' y W presionada'}: ${quieto || andando}. Se ve doble o vibrando. Algo mas mueve la camara ademas del jugador: busca dos ciclos de dibujo o dos lineas que escriban camera.position o camera.rotation (por ejemplo una camara automatica copiada de otra pieza) y deja solo una`);
+}
+
+// colisiones contra lo que se VE: saca las cajas de las paredes dibujadas y camina un rato entre ellas
+function vigilarParedes() {
+  const S = window.__prueba;
+  const C = S.choques = { dentro: null, cerca: 99, paredes: 0, raras: 0, n: 0 };
+  let cajas = [];
+  const medir = (escena) => {
+    cajas = []; C.raras = 0;
+    escena.traverseVisible((o) => {
+      if (!o.isMesh || !o.geometry) return;
+      if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+      const b = o.geometry.boundingBox, W = o.matrixWorld.elements;
+      for (let i = 0; i < (o.isInstancedMesh ? o.count : 1); i++) {
+        let M = W;
+        if (o.isInstancedMesh) { const a = o.instanceMatrix.array, k = i * 16; M = []; for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) M[c * 4 + r] = W[r] * a[k + c * 4] + W[4 + r] * a[k + c * 4 + 1] + W[8 + r] * a[k + c * 4 + 2] + W[12 + r] * a[k + c * 4 + 3]; }
+        const lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9];
+        for (const x of [b.min.x, b.max.x]) for (const y of [b.min.y, b.max.y]) for (const z of [b.min.z, b.max.z]) for (let r = 0; r < 3; r++) { const v = M[r] * x + M[4 + r] * y + M[8 + r] * z + M[12 + r]; lo[r] = Math.min(lo[r], v); hi[r] = Math.max(hi[r], v); }
+        if (hi[1] - lo[1] < 1.4 || hi[0] - lo[0] < 1e-6 && hi[2] - lo[2] < 1e-6) continue;      // piso, techo, lamparas
+        const chueca = [0, 8].some((c) => Math.abs(M[c]) > 0.01 && Math.abs(M[c + 2]) > 0.01);
+        if (chueca || Math.min(hi[0] - lo[0], hi[2] - lo[2]) > 2.6) { C.raras++; continue; }    // girada o varias paredes en una malla: no se puede medir asi
+        cajas.push([lo[0], lo[2], hi[0], hi[2], lo[1], hi[1]]);
+      }
+    });
+    C.paredes = cajas.length;
+  };
+  S.vigila = (escena, x, y, z) => {
+    if (C.n++ % 20 === 0) medir(escena);
+    C.cerca = 99;
+    for (const c of cajas) {
+      if (y < c[4] || y > c[5]) continue;
+      const d = Math.hypot(Math.max(c[0] - x, 0, x - c[2]), Math.max(c[1] - z, 0, z - c[3]));
+      if (d < C.cerca) C.cerca = d;
+      if (!C.dentro && x > c[0] + 0.04 && x < c[2] - 0.04 && z > c[1] + 0.04 && z < c[3] - 0.04) C.dentro = { x: x.toFixed(1), z: z.toFixed(1) };
+    }
+  };
+}
+async function probarChoques(p, problemas, datos) {
+  await p.evaluate(vigilarParedes);
+  const ver = () => p.evaluate(() => ({ ...window.__prueba.choques, ...window.__prueba.camara }));
+  let andado = 0, topes = 0, nada = null;
+  const t0 = Date.now(); let a = await ver();
+  for (let tramo = 0; tramo < 16 && Date.now() - t0 < 100000; tramo++) {
+    await p.keyboard.down('KeyW');
+    for (let i = 0; i < 32; i++) {
+      const n0 = a.n, t = Date.now(); let b = a;
+      while (b.n < n0 + 12 && Date.now() - t < 4000) { await dormir(40); b = await ver(); }
+      const d = Math.hypot(b.x - a.x, b.z - a.z); andado += d; a = b;
+      if (b.dentro) break;
+      if (i && d < 0.03) { topes++; if (b.cerca > 0.7 && b.cerca < 99) nada ||= `x=${b.x.toFixed(1)} z=${b.z.toFixed(1)}, con la pared visible mas cercana a ${b.cerca.toFixed(1)} m`; break; }
+    }
+    await p.keyboard.up('KeyW');
+    if (a.dentro || nada) break;
+    for (let i = 0; i < 7 + (tramo * 5) % 13; i++) await p.evaluate(() => (document.pointerLockElement || document.querySelector('canvas')).dispatchEvent(new MouseEvent('mousemove', { bubbles: true, movementX: 75, movementY: 0 })));
+    await dormir(200); a = await ver();
+  }
+  datos.choques = { caminado: `${andado.toFixed(1)} m`, paredes_visibles: a.paredes, topes };
+  if (!a.paredes) return;
+  const donde = 'Compara las coordenadas de los rectangulos de colision con las de las paredes dibujadas: deben estar las dos en coordenadas del mundo (sumar la posicion del chunk), con el mismo centro, tamano y chunks vecinos incluidos';
+  if (a.dentro) problemas.push(`colisiones: el jugador atraveso una pared visible en x=${a.dentro.x} z=${a.dentro.z} (chunk ${Math.floor(a.dentro.x / 16)},${Math.floor(a.dentro.z / 16)} si miden 16 m). ${donde}`);
+  if (nada && !a.raras) problemas.push(`colisiones: el jugador choco con algo invisible en ${nada}. ${donde}`);
 }
 
 // camina con cada tecla y compara el desplazamiento contra la direccion a la que mira la camara
@@ -275,6 +337,7 @@ try {
     await dormir(500);
     if (await p.evaluate(() => !!window.__prueba.camara)) await probarParpadeo(p, problemas, datos);
     if (MUEVE && !problemas.length) await probarMovimiento(p, problemas, datos);
+    if (MUEVE && process.env.GREMIO_CHOQUES === '1' && !problemas.length) await probarChoques(p, problemas, datos);
   }
 } catch (e) { anotar(problemas, `la prueba fallo: ${e.message}`); }
 await fin();

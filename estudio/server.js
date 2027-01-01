@@ -502,10 +502,10 @@ async function trabajoImagen(t, P, m, e, cand, destino, log) {
 }
 
 // abre el juego en un navegador y resume el resultado para el modelo
-async function probarJuego(repo, captura, { exigeIntro, movimiento, ruta, escena }) {
+async function probarJuego(repo, captura, { exigeIntro, movimiento, choques, ruta, escena }) {
   let d;
   try {
-    const { stdout } = await sh(process.execPath, [path.join(AQUI, 'probar-juego.mjs'), repo, captura], { timeout: 390000, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, GREMIO_EXIGE_INTRO: exigeIntro === undefined ? '' : exigeIntro ? '1' : '0', GREMIO_MOVIMIENTO: movimiento || '', GREMIO_RUTA: ruta || '/', GREMIO_ESCENA: escena || '', GREMIO_REPOS: Object.values(await proyectosCfg()).map((c) => c.repo).filter(Boolean).join(path.delimiter) } });
+    const { stdout } = await sh(process.execPath, [path.join(AQUI, 'probar-juego.mjs'), repo, captura], { timeout: 390000, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, GREMIO_EXIGE_INTRO: exigeIntro === undefined ? '' : exigeIntro ? '1' : '0', GREMIO_MOVIMIENTO: movimiento || '', GREMIO_CHOQUES: choques ? '1' : '', GREMIO_RUTA: ruta || '/', GREMIO_ESCENA: escena || '', GREMIO_REPOS: Object.values(await proyectosCfg()).map((c) => c.repo).filter(Boolean).join(path.delimiter) } });
     d = JSON.parse(stdout.trim().split('\n').pop());
   } catch (err) { d = { ok: false, problemas: [`no se pudo probar: ${(err.stderr || err.message).slice(-400)}`], avisos: [], datos: {} }; }
   const texto = [d.ok ? 'OK: el juego abre y se ve algo en pantalla.' : 'FALLA:', ...d.problemas.map((x) => `- ${x}`), ...d.avisos.map((x) => `aviso: ${x}`), `datos: ${JSON.stringify(d.datos)}`].join('\n');
@@ -571,7 +571,7 @@ async function trabajoCodigo(taller, P, m, e, log, soloRescate = false) {
       const ajenos = await archivosAjenos(P.repo, m, pieza);
       if (ajenos.length) return malo(`cambiaste archivos que no te tocan: ${ajenos.slice(0, 8).join(', ')}. Dejalos como estaban (git show HEAD:ruta te da el original)`);
     }
-    return probarJuego(P.repo, path.join(P.raiz, rutaCaptura), { exigeIntro: e.exige_intro, movimiento: e.movimiento ?? m.movimiento, ruta: rutaPieza(m, e), escena: e.escena });
+    return probarJuego(P.repo, path.join(P.raiz, rutaCaptura), { exigeIntro: e.exige_intro, movimiento: e.movimiento ?? m.movimiento, choques: e.choques ?? m.choques, ruta: rutaPieza(m, e), escena: e.escena });
   };
   const revisarCheck = async () => {
     const pkg = await leerJSON(path.join(P.repo, 'package.json'), {});
